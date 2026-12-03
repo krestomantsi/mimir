@@ -11,6 +11,7 @@ Settings :: struct {
 	provider:                  string `json:"provider,omitempty"`,
 	model:                     string `json:"model"`,
 	thinking_level:            string `json:"thinking_level"`,
+	theme:                     string `json:"theme,omitempty"`,
 	api:                       string `json:"api"`,
 	system_prompt:             string `json:"system_prompt"`,
 	max_turns:                 int    `json:"max_turns"`,
@@ -80,6 +81,11 @@ settings_apply_file :: proc(app: ^App, path: string, is_override := false) -> bo
 	if !is_override || strings.contains(raw_str, `"thinking_level"`) {
 		app.thinking_level = strings.clone(settings.thinking_level, context.allocator)
 	}
+	if len(settings.theme) > 0 {
+		if applied_name, tok := theme_apply(settings.theme); tok {
+			app.theme = strings.clone(applied_name, context.allocator)
+		}
+	}
 	if len(settings.api) > 0 {
 		settings_apply_api(app, settings.api)
 	}
@@ -137,6 +143,7 @@ settings_save :: proc(app: ^App) -> (path: string, err_msg: string) {
 		provider                  = active_prov,
 		model                     = app.model,
 		thinking_level            = app.thinking_level,
+		theme                     = app.theme,
 		api                       = api_mode_name(app.api),
 		system_prompt             = app.system_prompt,
 		max_turns                 = app.max_turns,

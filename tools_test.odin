@@ -1035,3 +1035,68 @@ test_format_duration :: proc(t: ^testing.T) {
 	testing.expect_value(t, format_elapsed_live(12300 * time.Millisecond), "12.3s")
 	testing.expect_value(t, format_elapsed_live(65 * time.Second), "1m 05s")
 }
+
+@(test)
+test_themes :: proc(t: ^testing.T) {
+	expected_names := [?]string{
+		"default",
+		"deepwhite",
+		"nvluna",
+		"rose-pine",
+		"rose-pine-main",
+		"rose-pine-moon",
+		"rose-pine-dawn",
+		"catppuccin",
+		"catppuccin-mocha",
+		"catppuccin-macchiato",
+		"catppuccin-frappe",
+		"catppuccin-latte",
+		"kanagawa",
+		"kanagawa-wave",
+		"kanagawa-dragon",
+		"kanagawa-lotus",
+		"vesper",
+		"everforest",
+		"github_dark",
+		"github_dark_default",
+		"github_dark_dimmed",
+		"github_dark_high_contrast",
+		"github_dark_colorblind",
+		"github_dark_tritanopia",
+		"github_light",
+		"github_light_default",
+		"github_light_high_contrast",
+		"github_light_colorblind",
+		"github_light_tritanopia",
+		"tokyonight",
+		"tokyonight-night",
+		"tokyonight-storm",
+		"tokyonight-moon",
+		"tokyonight-day",
+	}
+	testing.expect_value(t, len(THEMES), len(expected_names))
+	for name in expected_names {
+		tp, ok := theme_find(name)
+		testing.expect(t, ok, name)
+		testing.expect_value(t, tp.name, name)
+		if name != "default" {
+			testing.expect(t, len(tp.cyan) == 7 && tp.cyan[0] == '#', name)
+			testing.expect(t, len(tp.bg_dark) == 7 && tp.bg_dark[0] == '#', name)
+			testing.expect(t, len(tp.fg_gray) == 7 && tp.fg_gray[0] == '#', name)
+		}
+	}
+
+	// Case-insensitive lookup and unknown theme rejection
+	tp_ci, ok_ci := theme_find("TOKYONIGHT-NIGHT")
+	testing.expect(t, ok_ci && tp_ci.name == "tokyonight-night")
+	_, ok_bad := theme_find("nonexistent-theme")
+	testing.expect(t, !ok_bad)
+
+	// Command & slash command parsing
+	cmd, cok := parse_command("theme")
+	testing.expect(t, cok && cmd == .Theme)
+	cmd2, cok2 := parse_command("themes")
+	testing.expect(t, cok2 && cmd2 == .Theme)
+	testing.expect_value(t, parse_slash_command("/theme"), Slash_Command.Theme)
+	testing.expect_value(t, parse_slash_command("/themes"), Slash_Command.Theme)
+}

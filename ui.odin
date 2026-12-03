@@ -13,19 +13,33 @@ ANSI_ITALIC    :: "\x1b[3m"
 ANSI_BOLD      :: "\x1b[1m"
 ANSI_UNDERLINE :: "\x1b[4m"
 ANSI_STRIKE    :: "\x1b[9m"
-ANSI_CYAN      :: "\x1b[36m"
-ANSI_BLUE      :: "\x1b[34m"
-ANSI_MAGENTA   :: "\x1b[35m"
-ANSI_GREEN     :: "\x1b[32m"
-ANSI_YELLOW    :: "\x1b[33m"
-ANSI_RED       :: "\x1b[31m"
-ANSI_ORANGE    :: "\x1b[38;5;215m"
-ANSI_PURPLE    :: "\x1b[38;5;141m"
-ANSI_SKY       :: "\x1b[38;5;117m"
-ANSI_BG_DARK   :: "\x1b[48;5;236m"
-ANSI_BG_CODE   :: "\x1b[48;5;237m"
-ANSI_FG_GRAY   :: "\x1b[38;5;250m"
 ANSI_CLR_LN    :: "\x1b[2K\r"
+
+ANSI_DEFAULT_CYAN    :: "\x1b[36m"
+ANSI_DEFAULT_BLUE    :: "\x1b[34m"
+ANSI_DEFAULT_MAGENTA :: "\x1b[35m"
+ANSI_DEFAULT_GREEN   :: "\x1b[32m"
+ANSI_DEFAULT_YELLOW  :: "\x1b[33m"
+ANSI_DEFAULT_RED     :: "\x1b[31m"
+ANSI_DEFAULT_ORANGE  :: "\x1b[38;5;215m"
+ANSI_DEFAULT_PURPLE  :: "\x1b[38;5;141m"
+ANSI_DEFAULT_SKY     :: "\x1b[38;5;117m"
+ANSI_DEFAULT_BG_DARK :: "\x1b[48;5;236m"
+ANSI_DEFAULT_BG_CODE :: "\x1b[48;5;237m"
+ANSI_DEFAULT_FG_GRAY :: "\x1b[38;5;250m"
+
+ANSI_CYAN:    string = ANSI_DEFAULT_CYAN
+ANSI_BLUE:    string = ANSI_DEFAULT_BLUE
+ANSI_MAGENTA: string = ANSI_DEFAULT_MAGENTA
+ANSI_GREEN:   string = ANSI_DEFAULT_GREEN
+ANSI_YELLOW:  string = ANSI_DEFAULT_YELLOW
+ANSI_RED:     string = ANSI_DEFAULT_RED
+ANSI_ORANGE:  string = ANSI_DEFAULT_ORANGE
+ANSI_PURPLE:  string = ANSI_DEFAULT_PURPLE
+ANSI_SKY:     string = ANSI_DEFAULT_SKY
+ANSI_BG_DARK: string = ANSI_DEFAULT_BG_DARK
+ANSI_BG_CODE: string = ANSI_DEFAULT_BG_CODE
+ANSI_FG_GRAY: string = ANSI_DEFAULT_FG_GRAY
 
 // Blinking block cursor drawn while streaming / waiting for tokens.
 UI_CURSOR_GLYPH :: "▌"

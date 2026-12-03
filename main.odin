@@ -285,6 +285,7 @@ Command :: enum {
 	Models,
 	Sessions,
 	Settings,
+	Theme,
 	System_Prompt,
 	Login,
 	Help,
@@ -295,6 +296,7 @@ Slash_Command :: enum {
 	Help,
 	Model,
 	Think,
+	Theme,
 	Models,
 	Settings,
 	Save_Settings,
@@ -324,6 +326,7 @@ App :: struct {
 	model:              string,
 	api:                API_Mode,
 	thinking_level:     string, // "", "low", "medium", "high"
+	theme:              string, // "default" or theme name
 	system_prompt:      string,
 	cwd:                string,
 	max_turns:          int,
@@ -377,6 +380,7 @@ app_init :: proc(app: ^App) {
 	app.api = .Auto
 	app.thinking_level = "high"
 	app.system_prompt = DEFAULT_SYSTEM_PROMPT
+	app.theme = "default"
 	app.cwd = cwd if err == nil else "."
 	app.max_turns = DEFAULT_MAX_TURNS
 	app.timeout_secs = DEFAULT_TIMEOUT_SECS
@@ -826,6 +830,8 @@ parse_command :: proc(s: string) -> (cmd: Command, ok: bool) {
 		return .Sessions, true
 	case "settings":
 		return .Settings, true
+	case "theme", "themes":
+		return .Theme, true
 	case "system-prompt", "system":
 		return .System_Prompt, true
 	case "login":
@@ -844,6 +850,8 @@ parse_slash_command :: proc(s: string) -> Slash_Command {
 		return .Model
 	case "/think", "/t":
 		return .Think
+	case "/theme", "/themes":
+		return .Theme
 	case "/models":
 		return .Models
 	case "/settings":
@@ -894,6 +902,7 @@ Usage:
   mimir models [--all] [--json]            List models available to your active provider
   mimir sessions                           List saved sessions
   mimir settings [flags] [--save]          Show or save persistent settings
+  mimir theme [name] [--save]              List or set color theme
   mimir system-prompt [flags]              Print the effective system prompt to stdout
   mimir login [copilot] [--enterprise <d>] Authenticate with GitHub Copilot OAuth device flow
   mimir login sierra [--key <key>] [--url <url>]
@@ -903,6 +912,7 @@ Usage:
 Interactive commands (Tab to autocomplete):
   /model <id>                             Switch active model
   /think off|low|medium|high              Set reasoning/thinking level
+  /theme [name]                           List or switch color theme
   /models                                 List available models
   /provider [copilot|sierra]              Show or switch active provider
   /sessions [query]                       List saved sessions (grouped by project, optional filter)
@@ -929,6 +939,7 @@ Flags:
   -m, --model <id>                        Model ID (default: gpt-6-luna for Copilot, first model for SIERRA)
   --api auto|chat|responses|messages      Force wire protocol (default: auto)
   -t, --think off|low|medium|high         Enable model reasoning/thinking display
+  --theme <name>                          Select color theme (default, deepwhite, tokyonight, ...)
   -s, --system <prompt>                   Override system prompt
   -r, --resume [id|#|last]                Restore a saved session on startup (alias: --restore)
   --tools / --no-tools                    Enable or disable coding tools
@@ -1194,6 +1205,7 @@ print_settings :: proc(app: ^App) {
 	fmt.printf("model:          %s\n", app.model)
 	fmt.printf("api:            %s\n", api_mode_name(app.api))
 	fmt.printf("thinking_level: %s\n", think)
+	fmt.printf("theme:          %s\n", app.theme if len(app.theme) > 0 else "default")
 	if app.max_turns <= 0 {
 		fmt.println("max_turns:      unbounded (0)")
 	} else {
@@ -1269,6 +1281,14 @@ parse_agent_flags :: proc(app: ^App, args: []string) -> (flags: Agent_Flags, ok:
 		case (a == "--think" || a == "-t") && i + 1 < len(args):
 			v := args[i + 1]; i += 1; flags.think_set = true
 			app.thinking_level = "" if v == "off" || v == "none" else v
+		case a == "--theme" && i + 1 < len(args):
+			v := args[i + 1]; i += 1
+			if applied_name, tok := theme_apply(v); tok {
+				app.theme = strings.clone(applied_name, context.allocator)
+			} else {
+				ui_error(app, fmt.tprintf("unknown theme %q (run 'mimir theme' to list themes)", v))
+				return {}, false
+			}
 		case (a == "--system" || a == "-s") && i + 1 < len(args):
 			app.system_prompt = args[i + 1]; i += 1; flags.system_set = true
 		case a == "--api" && i + 1 < len(args):
@@ -1338,7 +1358,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 	case .Help:
 		ui_info(
 			app,
-			"Commands: /model <id>  /think off|low|medium|high  /models  /provider [copilot|sierra]  /sessions [query]  /save [id]  /restore [id|#|last]  /fork [turn#] [id]  /rewind [turn#]  /export [file.md|html]  /subagent [opts] <prompt>  /parallel <t1> ;; <t2>  /compact [instructions]  /queue [clear]  /settings  /save-settings  /system-prompt  /login [copilot|sierra]  /clear  /quit",
+			"Commands: /model <id>  /think off|low|medium|high  /theme [name]  /models  /provider [copilot|sierra]  /sessions [query]  /save [id]  /restore [id|#|last]  /fork [turn#] [id]  /rewind [turn#]  /export [file.md|html]  /subagent [opts] <prompt>  /parallel <t1> ;; <t2>  /compact [instructions]  /queue [clear]  /settings  /save-settings  /system-prompt  /login [copilot|sierra]  /clear  /quit",
 		)
 	case .Model:
 		if len(fields) > 1 {
@@ -1363,6 +1383,18 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 				"thinking: %s",
 				app.thinking_level if len(app.thinking_level) > 0 else "off",
 			)
+		}
+	case .Theme:
+		if len(fields) > 1 {
+			target := fields[1]
+			if applied_name, tok := theme_apply(target); tok {
+				app.theme = strings.clone(applied_name, context.allocator)
+				ui_info(app, "theme set to %s (use /save-settings to persist)", app.theme)
+			} else {
+				ui_error(app, fmt.tprintf("unknown theme %q (use /theme to list available themes)", target))
+			}
+		} else {
+			theme_list_print(app.theme, app.ui.is_tty)
 		}
 	case .Models:
 		if !auth_has_credentials(app.auth) && !app_ensure_auth(app) {
@@ -1773,6 +1805,38 @@ cmd_chat :: proc(app: ^App, args: []string) -> int {
 	return 0
 }
 
+cmd_theme :: proc(app: ^App, args: []string) -> int {
+	save := false
+	theme_name := ""
+	for a in args {
+		if a == "--save" || a == "--save-settings" {
+			save = true
+		} else if !strings.has_prefix(a, "-") && len(theme_name) == 0 {
+			theme_name = a
+		}
+	}
+	if len(theme_name) == 0 {
+		theme_list_print(app.theme, app.ui.is_tty)
+		return 0
+	}
+	applied_name, ok := theme_apply(theme_name)
+	if !ok {
+		ui_error(app, fmt.tprintf("unknown theme %q (run 'mimir theme' to list themes)", theme_name))
+		return 1
+	}
+	app.theme = strings.clone(applied_name, context.allocator)
+	ui_info(app, "theme set to %s", app.theme)
+	if save {
+		if path, err := settings_save(app); len(err) > 0 {
+			ui_error(app, err)
+			return 1
+		} else {
+			ui_info(app, "settings saved to %s", path)
+		}
+	}
+	return 0
+}
+
 cmd_run :: proc(app: ^App, args: []string) -> int {
 	flags, ok := parse_agent_flags(app, args)
 	if !ok {
@@ -1841,6 +1905,8 @@ run :: proc() -> int {
 		return cmd_sessions(&app, rest)
 	case .Settings:
 		return cmd_settings(&app, rest)
+	case .Theme:
+		return cmd_theme(&app, rest)
 	case .System_Prompt:
 		return cmd_system_prompt(&app, rest)
 	case .Login:

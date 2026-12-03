@@ -28,6 +28,7 @@ SLASH_COMMANDS :: [?]Slash_Command_Spec{
 	{"/help", "/help", false},
 	{"/model", "/model <id>", true},
 	{"/think", "/think off|low|medium|high", true},
+	{"/theme", "/theme [name]", true},
 	{"/models", "/models", false},
 	{"/settings", "/settings", false},
 	{"/save-settings", "/save-settings", false},
@@ -347,6 +348,12 @@ collect_completions :: proc(
 		for opt in ([?]string{"session.md", "session.html"}) {
 			if strings.has_prefix(opt, prefix) {
 				append(&matches, opt)
+			}
+		}
+	case .Theme:
+		for t in THEMES {
+			if strings.has_prefix(t.name, prefix) {
+				append(&matches, t.name)
 			}
 		}
 	case .None, .Help, .Models, .Settings, .Save_Settings, .System_Prompt, .Sessions, .Clear, .Quit:

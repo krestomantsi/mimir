@@ -1,0 +1,1037 @@
+package mimir
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strings"
+import "core:testing"
+import "core:time"
+
+@(private = "file")
+to_json :: proc(v: any) -> string {
+	b, _ := json.marshal(v, allocator = context.temp_allocator)
+	return string(b)
+}
+
+@(test)
+test_glob_match :: proc(t: ^testing.T) {
+	testing.expect(t, glob_match("*.odin", "main.odin"))
+	testing.expect(t, !glob_match("*.odin", "src/main.odin"))
+	testing.expect(t, glob_match("**/*.odin", "src/main.odin"))
+	testing.expect(t, glob_match("**/*.odin", "main.odin"))
+	testing.expect(t, glob_match("src/**/test_?.odin", "src/a/b/test_1.odin"))
+	testing.expect(t, !glob_match("src/**/test_?.odin", "src/a/b/test_12.odin"))
+}
+
+@(test)
+test_builtin_tools_list_find_grep_edit :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_tools_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	sub_dir, _ := filepath.join({tmp_dir, "sub"}, context.temp_allocator)
+	_ = os.make_directory_all(sub_dir)
+	git_dir, _ := filepath.join({tmp_dir, ".git"}, context.temp_allocator)
+	_ = os.make_directory_all(git_dir)
+
+	f1, _ := filepath.join({tmp_dir, "hello.odin"}, context.temp_allocator)
+	f2, _ := filepath.join({sub_dir, "notes.txt"}, context.temp_allocator)
+	f3, _ := filepath.join({git_dir, "ignored.odin"}, context.temp_allocator)
+	fbin, _ := filepath.join({tmp_dir, "bin.dat"}, context.temp_allocator)
+
+	_ = os.write_entire_file(f1, transmute([]byte)string("package demo\n\nhello_world :: proc() {}\n"))
+	_ = os.write_entire_file(f2, transmute([]byte)string("First Line\nHELLO again\nthird line\n"))
+	_ = os.write_entire_file(f3, transmute([]byte)string("hello_world in .git should be ignored\n"))
+	_ = os.write_entire_file(fbin, []byte{0x00, 'h', 'e', 'l', 'l', 'o', 0x00})
+
+	tools := default_tools()
+
+	// list_dir (non-recursive)
+	List_Args :: struct {
+		path:      string `json:"path"`,
+		recursive: bool   `json:"recursive,omitempty"`,
+	}
+	out, is_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "list_dir", arguments = to_json(List_Args{path = tmp_dir})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "hello.odin"))
+	testing.expect(t, strings.contains(out, "sub/"))
+
+	// list_dir (recursive, skips .git)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "list_dir", arguments = to_json(List_Args{path = tmp_dir, recursive = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "sub/notes.txt"))
+	testing.expect(t, !strings.contains(out, "ignored.odin"))
+
+	// find_files with glob
+	Find_Args :: struct {
+		path:    string `json:"path"`,
+		pattern: string `json:"pattern"`,
+	}
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "find_files", arguments = to_json(Find_Args{path = tmp_dir, pattern = "*.odin"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "hello.odin")
+
+	// grep literal/regex case-insensitive (skips binary and .git), grouped by file
+	Grep_Args :: struct {
+		path:        string `json:"path"`,
+		pattern:     string `json:"pattern"`,
+		glob:        string `json:"glob,omitempty"`,
+		regex:       ^bool  `json:"regex,omitempty"`,
+		literal:     bool   `json:"literal,omitempty"`,
+		ignore_case: bool   `json:"ignore_case,omitempty"`,
+	}
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = tmp_dir, pattern = "hello", ignore_case = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "## hello.odin"), out)
+	testing.expect(t, strings.contains(out, "3:hello_world :: proc() {}"), out)
+	testing.expect(t, strings.contains(out, "## sub/notes.txt"), out)
+	testing.expect(t, strings.contains(out, "2:HELLO again"), out)
+	testing.expect(t, !strings.contains(out, "bin.dat"))
+	testing.expect(t, !strings.contains(out, "ignored.odin"))
+
+	// grep regex (on by default) + glob filter
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "grep",
+			arguments = to_json(Grep_Args{path = tmp_dir, pattern = "hello_[a-z]+", glob = "*.odin"}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "## hello.odin"), out)
+	testing.expect(t, strings.contains(out, "3:hello_world"), out)
+	testing.expect(t, !strings.contains(out, "notes.txt"))
+	// edit + read verification
+	Edit_Args :: struct {
+		path:     string `json:"path"`,
+		old_text: string `json:"old_text"`,
+		new_text: string `json:"new_text"`,
+	}
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "edit",
+			arguments = to_json(Edit_Args{path = f1, old_text = "hello_world", new_text = "hi_world"}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+
+	Read_Args :: struct {
+		path:   string `json:"path"`,
+		offset: int    `json:"offset"`,
+		limit:  int    `json:"limit"`,
+	}
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "read", arguments = to_json(Read_Args{path = f1, offset = 3, limit = 1})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "3: hi_world :: proc() {}"), out)
+	testing.expect(t, strings.contains(out, "[showing lines 3-3 of 3]"), out)
+}
+
+@(test)
+test_sierra_auth_and_models_parsing :: proc(t: ^testing.T) {
+	// Provider detection & base URL
+	sierra_auth := Copilot_Auth{
+		provider       = "sierra",
+		sierra_api_key = "abs_test_key_12345",
+	}
+	testing.expect_value(t, auth_provider(sierra_auth), Provider.Sierra)
+	testing.expect(t, auth_has_credentials(sierra_auth))
+	testing.expect_value(t, copilot_base_url(sierra_auth, context.temp_allocator), SIERRA_DEFAULT_BASE_URL)
+
+	hdrs := sierra_headers(sierra_auth.sierra_api_key, {"Accept: application/json"}, context.temp_allocator)
+	testing.expect_value(t, len(hdrs), 2)
+	testing.expect_value(t, hdrs[0], "Api-Key: abs_test_key_12345")
+
+	// Parsing GET /v1/chat/completions/models response per SIERRA OpenAPI spec
+	sample_json := `{"models":[{"model":"gpt-4o","provider":"openai","description":"Flagship model","default_max_tokens":4096,"default_temperature":0.7,"min_temperature":0,"max_temperature":2,"supports_structured_outputs":true},{"model":"claude-3-7-sonnet","provider":"anthropic","default_max_tokens":8192}]}`
+	models, err := sierra_parse_models_json(sample_json, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, len(models), 2)
+	testing.expect_value(t, models[0].id, "gpt-4o")
+	testing.expect_value(t, models[0].vendor, "openai")
+	testing.expect_value(t, models[0].capabilities.limits.max_output_tokens, i64(4096))
+	testing.expect(t, models[0].model_picker_enabled)
+	testing.expect_value(t, models[1].id, "claude-3-7-sonnet")
+	testing.expect_value(t, models[1].vendor, "anthropic")
+
+	// Parse login args for sierra
+	la, lerr := parse_login_args({"sierra", "--url", "https://custom.example.com"})
+	testing.expect_value(t, lerr, "")
+	testing.expect_value(t, la.provider, Provider.Sierra)
+	testing.expect_value(t, la.base_url, "https://custom.example.com")
+
+	la2, lerr2 := parse_login_args({"sierra", "--key", "abs_secret"})
+	testing.expect_value(t, lerr2, "")
+	testing.expect_value(t, la2.provider, Provider.Sierra)
+	testing.expect_value(t, la2.api_key, "abs_secret")
+
+	// Tab completion for /login
+	dummy_app: App
+	rep0, matches0, is_cmd0 := collect_completions(&dummy_app, "/log", context.temp_allocator)
+	testing.expect_value(t, rep0, 0)
+	testing.expect(t, is_cmd0)
+	testing.expect_value(t, len(matches0), 1)
+	testing.expect_value(t, matches0[0], "/login")
+
+	rep1, matches1, is_cmd1 := collect_completions(&dummy_app, "/login ", context.temp_allocator)
+	testing.expect_value(t, rep1, 7)
+	testing.expect(t, !is_cmd1)
+	testing.expect_value(t, len(matches1), 2)
+	testing.expect_value(t, matches1[0], "copilot")
+	testing.expect_value(t, matches1[1], "sierra")
+
+	rep2, matches2, _ := collect_completions(&dummy_app, "/login s", context.temp_allocator)
+	testing.expect_value(t, rep2, 7)
+	testing.expect_value(t, len(matches2), 1)
+	testing.expect_value(t, matches2[0], "sierra")
+
+	rep3, matches3, _ := collect_completions(&dummy_app, "/login c", context.temp_allocator)
+	testing.expect_value(t, rep3, 7)
+	testing.expect_value(t, len(matches3), 1)
+	testing.expect_value(t, matches3[0], "copilot")
+}
+
+@(test)
+test_paste_sanitization_and_multiline_layout :: proc(t: ^testing.T) {
+	raw_email := "From: alice@example.com\r\nSubject: Hello\r\n\r\nHi team,\r\n\tPlease review.\x00\x07\rThanks!"
+	clean := string(sanitize_pasted_bytes(transmute([]byte)string(raw_email), context.temp_allocator))
+	testing.expect_value(t, clean, "From: alice@example.com\nSubject: Hello\n\nHi team,\n  Please review.\nThanks!")
+
+	// Single-line layout
+	er, _, cr, cc, _ := measure_multiline_layout(transmute([]byte)string("hello"), 5, 2, 80)
+	testing.expect_value(t, er, 0)
+	testing.expect_value(t, cr, 0)
+	testing.expect_value(t, cc, 7)
+
+	// Multi-line layout with explicit newlines
+	ml := transmute([]byte)string("line1\nline2\nline3")
+	er2, _, cr2, cc2, _ := measure_multiline_layout(ml, len(ml), 2, 80)
+	testing.expect_value(t, er2, 2)
+	testing.expect_value(t, cr2, 2)
+	testing.expect_value(t, cc2, 5)
+}
+
+@(test)
+test_retry_and_backoff_helpers :: proc(t: ^testing.T) {
+	// Retryable HTTP status codes (including Cloudflare 520/524/525)
+	testing.expect(t, is_retryable_http_status(429))
+	testing.expect(t, is_retryable_http_status(500))
+	testing.expect(t, is_retryable_http_status(502))
+	testing.expect(t, is_retryable_http_status(503))
+	testing.expect(t, is_retryable_http_status(504))
+	testing.expect(t, is_retryable_http_status(520))
+	testing.expect(t, is_retryable_http_status(524))
+	testing.expect(t, is_retryable_http_status(525))
+	testing.expect(t, is_retryable_http_status(529))
+	testing.expect(t, !is_retryable_http_status(400))
+	testing.expect(t, !is_retryable_http_status(401))
+	testing.expect(t, !is_retryable_http_status(404))
+
+	// Non-retryable quota/billing limit detection
+	testing.expect(t, is_non_retryable_limit_error(`{"error":{"code":"insufficient_quota"}}`))
+	testing.expect(t, is_non_retryable_limit_error(`Monthly usage limit reached`))
+	testing.expect(t, !is_non_retryable_limit_error(`{"error":{"message":"rate limit exceeded, try again"}}`))
+
+	// Pi-aligned exponential backoff (2s, 4s, 8s) & 60s Retry-After cap
+	testing.expect_value(t, retry_backoff_ms(0, 0), 2000)
+	testing.expect_value(t, retry_backoff_ms(1, 0), 4000)
+	testing.expect_value(t, retry_backoff_ms(2, 0), 8000)
+	testing.expect_value(t, retry_backoff_ms(0, 2.5), 2500)
+	testing.expect_value(t, retry_backoff_ms(0, 0.05), 250)
+	testing.expect_value(t, retry_backoff_ms(0, 120), 60_000)
+}
+
+@(test)
+test_bash_timeout_and_normal_exit :: proc(t: ^testing.T) {
+	tools := default_tools()
+
+	Bash_Args :: struct {
+		command: string `json:"command"`,
+		timeout: int    `json:"timeout,omitempty"`,
+	}
+
+	// Normal command succeeds and returns stdout
+	out, is_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "echo hello-mimir", timeout = 10})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "hello-mimir"))
+
+	// Slow command hits timeout and is terminated cleanly
+	sleep_cmd := "sleep 5"
+	when ODIN_OS == .Windows {
+		sleep_cmd = "Start-Sleep -Seconds 5"
+	}
+	tout, terr := dispatch_tool(
+		tools,
+		Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = sleep_cmd, timeout = 1})},
+		context.temp_allocator,
+	)
+	testing.expect(t, terr, "expected bash timeout to return error")
+	testing.expect(t, strings.contains(tout, "timed out after 1s"), tout)
+}
+
+@(test)
+test_project_instructions_discovery :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_instr_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	git_dir, _ := filepath.join({tmp_dir, ".git"}, context.temp_allocator)
+	sub_dir, _ := filepath.join({tmp_dir, "pkg", "sub"}, context.temp_allocator)
+	_ = os.make_directory_all(git_dir)
+	_ = os.make_directory_all(sub_dir)
+
+	root_override, _ := filepath.join({tmp_dir, "AGENTS.override.md"}, context.temp_allocator)
+	root_agents, _ := filepath.join({tmp_dir, "AGENTS.md"}, context.temp_allocator)
+	root_claude, _ := filepath.join({tmp_dir, "CLAUDE.md"}, context.temp_allocator)
+	sub_claude, _ := filepath.join({sub_dir, "CLAUDE.md"}, context.temp_allocator)
+
+	_ = os.write_entire_file(root_override, transmute([]byte)string("\xef\xbb\xbfRoot OVERRIDE rules"))
+	_ = os.write_entire_file(root_agents, transmute([]byte)string("Root AGENTS should be overridden"))
+	_ = os.write_entire_file(root_claude, transmute([]byte)string("Root CLAUDE should be skipped"))
+	_ = os.write_entire_file(sub_claude, transmute([]byte)string("Subdir CLAUDE rules"))
+
+	found := discover_project_instructions(sub_dir, context.temp_allocator, include_global = false)
+	testing.expect_value(t, len(found), 2)
+	testing.expect(t, strings.has_suffix(found[0].path, "/AGENTS.override.md"), found[0].path)
+	testing.expect_value(t, found[0].content, "Root OVERRIDE rules")
+	testing.expect(t, strings.has_suffix(found[1].path, "/pkg/sub/CLAUDE.md"), found[1].path)
+	testing.expect_value(t, found[1].content, "Subdir CLAUDE rules")
+
+	// Default system prompt embeds <project_instructions>
+	app: App
+	app.cwd = sub_dir
+	app.tools = default_tools()
+	prompt := effective_system_prompt(&app, context.temp_allocator)
+	testing.expect(t, strings.contains(prompt, "<project_instructions>"))
+	testing.expect(t, strings.contains(prompt, "Root OVERRIDE rules"))
+	testing.expect(t, strings.contains(prompt, "Subdir CLAUDE rules"))
+}
+
+@(test)
+test_protocol_request_and_sse_fixtures :: proc(t: ^testing.T) {
+	app: App
+	app.model = "claude-sonnet-4"
+	app.thinking_level = "xhigh"
+	app.system_prompt = "You are concise."
+	app.tools = default_tools()
+	app.stream_think = strings.builder_make(context.temp_allocator)
+	app.stream_text = strings.builder_make(context.temp_allocator)
+	app.turns = make([dynamic]Turn, 0, 4, context.temp_allocator)
+	append(&app.turns, Turn{role = .User, text = "Inspect main.odin"})
+	append(&app.turns, Turn{
+		role         = .Assistant,
+		thinking     = "checking file",
+		thinking_sig = "sig_abc",
+		tool_calls   = []Tool_Call{{id = "call_1", name = "read", arguments = `{"path":"main.odin"}`}},
+	})
+	append(&app.turns, Turn{role = .Tool_Result, call_id = "call_1", tool_name = "read", text = "package mimir"})
+
+	// 1. Anthropic /v1/messages request JSON: valid JSON, cache_control on system/tools/last turn, pi-aligned xhigh budget
+	msg_path, msg_body := build_request_json(&app, .Messages)
+	testing.expect_value(t, msg_path, "/v1/messages")
+	parsed_msg, perr := json.parse_string(msg_body, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None, "messages request JSON should parse cleanly")
+	_ = parsed_msg
+	testing.expect(t, strings.contains(msg_body, `"max_tokens":32768`))
+	testing.expect(t, strings.contains(msg_body, `"budget_tokens":16384`))
+	testing.expect(t, strings.count(msg_body, `"cache_control":{"type":"ephemeral"}`) == 3)
+
+	// 2. OpenAI /responses request JSON parses cleanly
+	resp_path, resp_body := build_request_json(&app, .Responses)
+	testing.expect_value(t, resp_path, "/responses")
+	_, rperr := json.parse_string(resp_body, allocator = context.temp_allocator)
+	testing.expect(t, rperr == .None, "responses request JSON should parse cleanly")
+
+	// 3. Chat /chat/completions request JSON parses cleanly and preserves reasoning_opaque
+	chat_path, chat_body := build_request_json(&app, .Chat)
+	testing.expect_value(t, chat_path, "/chat/completions")
+	_, cperr := json.parse_string(chat_body, allocator = context.temp_allocator)
+	testing.expect(t, cperr == .None, "chat request JSON should parse cleanly")
+	testing.expect(t, strings.contains(chat_body, `"reasoning_opaque":"sig_abc"`), chat_body)
+	testing.expect(t, strings.contains(chat_body, `"reasoning_text":"checking file"`), chat_body)
+	// 4. SSE fixture: Anthropic /v1/messages (thinking + signature + text + tool_use + cache usage)
+	{
+		strings.builder_reset(&app.stream_think)
+		strings.builder_reset(&app.stream_text)
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Messages,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		lines := []string{
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":400,"cache_creation_input_tokens":50,"output_tokens":1}}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"step 1"}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"sig_xyz"}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Done."}}`,
+			`data: {"type":"content_block_start","content_block":{"type":"tool_use","id":"tu_1","name":"read"}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`,
+			`data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"\"a.odin\"}"}}`,
+			`data: {"type":"message_delta","usage":{"output_tokens":42}}`,
+		}
+		for ln in lines {
+			sse_handle_line(&s, ln)
+		}
+		testing.expect_value(t, strings.to_string(app.stream_think), "step 1")
+		testing.expect_value(t, strings.to_string(s.sig_buf), "sig_xyz")
+		testing.expect_value(t, strings.to_string(app.stream_text), "Done.")
+		testing.expect_value(t, len(s.calls), 1)
+		testing.expect_value(t, s.calls[0].id, "tu_1")
+		testing.expect_value(t, s.calls[0].name, "read")
+		testing.expect_value(t, strings.to_string(s.calls[0].args), `{"path":"a.odin"}`)
+		testing.expect_value(t, s.usage.input_tokens, i64(550))
+		testing.expect_value(t, s.usage.cached_tokens, i64(400))
+		testing.expect_value(t, s.usage.cache_write_tokens, i64(50))
+		testing.expect_value(t, s.usage.output_tokens, i64(42))
+	}
+
+	// 5. SSE fixture: OpenAI /responses (reasoning + text + function_call + usage)
+	{
+		strings.builder_reset(&app.stream_think)
+		strings.builder_reset(&app.stream_text)
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Responses,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		lines := []string{
+			`data: {"type":"response.reasoning_summary_text.delta","delta":"thinking..."}`,
+			`data: {"type":"response.output_text.delta","delta":"Hello!"}`,
+			`data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"fc_1","name":"grep","arguments":"{\"pattern\":\"foo\"}"}}`,
+			`data: {"type":"response.completed","response":{"usage":{"input_tokens":300,"output_tokens":25,"total_tokens":325,"input_tokens_details":{"cached_tokens":120}}}}`,
+		}
+		for ln in lines {
+			sse_handle_line(&s, ln)
+		}
+		testing.expect_value(t, strings.to_string(app.stream_think), "thinking...")
+		testing.expect_value(t, strings.to_string(app.stream_text), "Hello!")
+		testing.expect_value(t, len(s.calls), 1)
+		testing.expect_value(t, s.calls[0].id, "fc_1")
+		testing.expect_value(t, s.calls[0].name, "grep")
+		testing.expect_value(t, strings.to_string(s.calls[0].args), `{"pattern":"foo"}`)
+		testing.expect_value(t, s.usage.input_tokens, i64(300))
+		testing.expect_value(t, s.usage.cached_tokens, i64(120))
+		testing.expect_value(t, s.usage.output_tokens, i64(25))
+	}
+
+	// 6. SSE fixture: /chat/completions (chunked tool_calls + usage)
+	{
+		strings.builder_reset(&app.stream_think)
+		strings.builder_reset(&app.stream_text)
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Chat,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		lines := []string{
+			`data: {"choices":[{"delta":{"reasoning_content":"plan","reasoning_opaque":"opaque_sig_1","content":"Ok"}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc_1","function":{"name":"list_dir","arguments":"{\"path\":"}}]}}]}`,
+			`data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\".\"}"}}]}}]}`,
+			`data: {"choices":[],"usage":{"prompt_tokens":200,"completion_tokens":15,"total_tokens":215,"prompt_tokens_details":{"cached_tokens":80}}}`,
+			`data: [DONE]`,
+		}
+		for ln in lines {
+			sse_handle_line(&s, ln)
+		}
+		testing.expect_value(t, strings.to_string(app.stream_think), "plan")
+		testing.expect_value(t, strings.to_string(s.sig_buf), "opaque_sig_1")
+		testing.expect_value(t, strings.to_string(app.stream_text), "Ok")
+		testing.expect_value(t, s.calls[0].id, "tc_1")
+		testing.expect_value(t, s.calls[0].name, "list_dir")
+		testing.expect_value(t, strings.to_string(s.calls[0].args), `{"path":"."}`)
+		testing.expect_value(t, s.usage.input_tokens, i64(200))
+		testing.expect_value(t, s.usage.cached_tokens, i64(80))
+		testing.expect_value(t, s.usage.output_tokens, i64(15))
+	}
+}
+
+@(test)
+test_anthropic_invalid_tool_input_and_consecutive_users :: proc(t: ^testing.T) {
+	app: App
+	app.model = "claude-sonnet-4"
+	app.thinking_level = ""
+	app.system_prompt = "Be brief."
+	app.tools = default_tools()
+	app.turns = make([dynamic]Turn, 0, 4, context.temp_allocator)
+	append(&app.turns, Turn{role = .User, text = "first"})
+	append(&app.turns, Turn{role = .User, text = "second"})
+	append(&app.turns, Turn{
+		role       = .Assistant,
+		tool_calls = []Tool_Call{{id = "call_bad", name = "read", arguments = `{"path": truncated`}},
+	})
+	append(&app.turns, Turn{role = .Tool_Result, call_id = "call_bad", tool_name = "read", text = "err", is_error = true})
+
+	_, body := build_request_json(&app, .Messages)
+	parsed, perr := json.parse_string(body, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None, "malformed tool input should fall back to {} and produce valid JSON")
+	testing.expect(t, strings.contains(body, `"input":{}`), body)
+	// Consecutive user turns should be merged into a single user message.
+	root_obj := parsed.(json.Object)
+	msgs := root_obj["messages"].(json.Array)
+	testing.expect_value(t, len(msgs), 3) // merged user, assistant, tool_result
+}
+
+@(test)
+test_cancel_emits_synthetic_tool_results_and_parallel_reads :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_par_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	f1, _ := filepath.join({tmp_dir, "a.txt"}, context.temp_allocator)
+	f2, _ := filepath.join({tmp_dir, "b.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f1, transmute([]byte)string("alpha\n"))
+	_ = os.write_entire_file(f2, transmute([]byte)string("beta\n"))
+
+	app: App
+	app.tools = default_tools()
+	app.turns = make([dynamic]Turn, 0, 8, context.temp_allocator)
+
+	Read_Args :: struct {
+		path: string `json:"path"`,
+	}
+	calls := []Tool_Call{
+		{id = "c1", name = "read", arguments = to_json(Read_Args{path = f1})},
+		{id = "c2", name = "read", arguments = to_json(Read_Args{path = f2})},
+	}
+	cancelled := execute_turn_tool_calls(&app, calls, context.temp_allocator)
+	testing.expect(t, !cancelled)
+	testing.expect_value(t, len(app.turns), 2)
+	testing.expect_value(t, app.turns[0].call_id, "c1")
+	testing.expect(t, strings.contains(app.turns[0].text, "1: alpha"), app.turns[0].text)
+	testing.expect_value(t, app.turns[1].call_id, "c2")
+	testing.expect(t, strings.contains(app.turns[1].text, "1: beta"), app.turns[1].text)
+
+	// Cancellation before execution must still emit synthetic Tool_Result entries for all calls.
+	clear(&app.turns)
+	app.cancel = true
+	cancelled = execute_turn_tool_calls(&app, calls, context.temp_allocator)
+	testing.expect(t, cancelled)
+	testing.expect_value(t, len(app.turns), 2)
+	testing.expect(t, app.turns[0].is_error && strings.contains(app.turns[0].text, "cancelled"))
+	testing.expect(t, app.turns[1].is_error && strings.contains(app.turns[1].text, "cancelled"))
+}
+
+@(test)
+test_gitignore_and_edit_diagnostics_and_history_persistence :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_gi_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	dist_dir, _ := filepath.join({tmp_dir, "dist"}, context.temp_allocator)
+	_ = os.make_directory_all(dist_dir)
+	gi_path, _ := filepath.join({tmp_dir, ".gitignore"}, context.temp_allocator)
+	kept_path, _ := filepath.join({tmp_dir, "keep.odin"}, context.temp_allocator)
+	ign_log, _ := filepath.join({tmp_dir, "debug.log"}, context.temp_allocator)
+	ign_dist, _ := filepath.join({dist_dir, "bundle.js"}, context.temp_allocator)
+
+	_ = os.write_entire_file(gi_path, transmute([]byte)string("*.log\ndist/\n"))
+	_ = os.write_entire_file(kept_path, transmute([]byte)string("package demo\n\tfmt.println(\"hi\")\n"))
+	_ = os.write_entire_file(ign_log, transmute([]byte)string("needle in log\n"))
+	_ = os.write_entire_file(ign_dist, transmute([]byte)string("needle in dist\n"))
+
+	tools := default_tools()
+	Find_Args :: struct {
+		path: string `json:"path"`,
+	}
+	fout, ferr := dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Args{path = tmp_dir})}, context.temp_allocator)
+	testing.expect(t, !ferr, fout)
+	testing.expect(t, strings.contains(fout, "keep.odin"), fout)
+	testing.expect(t, !strings.contains(fout, "debug.log"), fout)
+	testing.expect(t, !strings.contains(fout, "bundle.js"), fout)
+
+	Grep_Args :: struct {
+		path:    string `json:"path"`,
+		pattern: string `json:"pattern"`,
+	}
+	gout, gerr := dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = tmp_dir, pattern = "needle"})}, context.temp_allocator)
+	testing.expect(t, !gerr, gout)
+	testing.expect_value(t, gout, "(no matches)")
+
+	// Edit diagnostics hint on whitespace mismatch + unified diff on success
+	Edit_Args :: struct {
+		path:     string `json:"path"`,
+		old_text: string `json:"old_text"`,
+		new_text: string `json:"new_text"`,
+	}
+	eout, eerr := dispatch_tool(
+		tools,
+		Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = kept_path, old_text = "    fmt.println(\"hi\")", new_text = "x"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, eerr)
+	testing.expect(t, strings.contains(eout, "closest match at line 2"), eout)
+
+	eout, eerr = dispatch_tool(
+		tools,
+		Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = kept_path, old_text = "\tfmt.println(\"hi\")", new_text = "\tfmt.println(\"bye\")"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !eerr, eout)
+	testing.expect(t, strings.contains(eout, "@@ -2,1 +2,1 @@"), eout)
+	testing.expect(t, strings.contains(eout, "-\tfmt.println(\"hi\")"), eout)
+	testing.expect(t, strings.contains(eout, "+\tfmt.println(\"bye\")"), eout)
+
+	// Persistent history round-trip + atomic write
+	hpath, _ := filepath.join({tmp_dir, "history"}, context.temp_allocator)
+	ed1 := Line_Editor{history = make([dynamic]string, 0, 8, context.allocator)}
+	defer line_editor_destroy(&ed1)
+	line_editor_push_history(&ed1, "first command")
+	line_editor_push_history(&ed1, "line1\nline2")
+	line_editor_save_history_to(&ed1, hpath)
+
+	ed2 := Line_Editor{history = make([dynamic]string, 0, 8, context.allocator)}
+	defer line_editor_destroy(&ed2)
+	line_editor_load_history_from(&ed2, hpath)
+	testing.expect_value(t, len(ed2.history), 2)
+	testing.expect_value(t, ed2.history[0], "first command")
+	testing.expect_value(t, ed2.history[1], "line1\nline2")
+
+	// Markdown line formatting
+	in_code := false
+	code_lang := ""
+	defer if len(code_lang) > 0 { delete(code_lang, context.allocator) }
+	h1_md := ui_format_markdown_line("# Title", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(h1_md, ANSI_BOLD) && strings.contains(h1_md, ANSI_MAGENTA))
+	h_md := ui_format_markdown_line("## Heading", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(h_md, ANSI_BOLD) && strings.contains(h_md, ANSI_CYAN) && strings.contains(h_md, "## Heading"))
+	inline_md := ui_format_markdown_line("Use `code`, **bold**, *em*, ~~old~~, and [link](https://odin-lang.org)", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(inline_md, ANSI_CYAN) && strings.contains(inline_md, ANSI_BG_CODE))
+	testing.expect(t, strings.contains(inline_md, ANSI_BOLD) && strings.contains(inline_md, ANSI_ITALIC))
+	testing.expect(t, strings.contains(inline_md, ANSI_STRIKE) && strings.contains(inline_md, ANSI_UNDERLINE))
+	list_md := ui_format_markdown_line("- [x] done item", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(list_md, ANSI_GREEN) && strings.contains(list_md, "☑"))
+	quote_md := ui_format_markdown_line("> quoted text", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(quote_md, ANSI_BLUE) && strings.contains(quote_md, "│"))
+	_ = ui_format_markdown_line("```odin", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, in_code)
+	testing.expect_value(t, code_lang, "odin")
+	code_md := ui_format_markdown_line("proc main() { x := 42 // note", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(code_md, ANSI_FG_GRAY))
+	testing.expect(t, strings.contains(code_md, ANSI_PURPLE)) // keyword: proc
+	testing.expect(t, strings.contains(code_md, ANSI_SKY))    // call: main(
+	testing.expect(t, strings.contains(code_md, ANSI_ORANGE)) // number: 42
+	testing.expect(t, strings.contains(code_md, ANSI_DIM))    // comment: // note
+	_ = ui_format_markdown_line("```", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, !in_code)
+	testing.expect_value(t, code_lang, "")
+
+	// Diff block highlighting
+	_ = ui_format_markdown_line("```diff", &in_code, context.temp_allocator, &code_lang)
+	diff_add := ui_format_markdown_line("+added line", &in_code, context.temp_allocator, &code_lang)
+	diff_del := ui_format_markdown_line("-removed line", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(diff_add, ANSI_GREEN))
+	testing.expect(t, strings.contains(diff_del, ANSI_RED))
+	_ = ui_format_markdown_line("```", &in_code, context.temp_allocator, &code_lang)
+}
+
+@(test)
+test_subagent_modes_parallel_safety_and_guards :: proc(t: ^testing.T) {
+	// Mode parsing
+	m1, ok1 := parse_subagent_mode("")
+	testing.expect(t, ok1 && m1 == .Explore)
+	m2, ok2 := parse_subagent_mode("explore")
+	testing.expect(t, ok2 && m2 == .Explore)
+	m3, ok3 := parse_subagent_mode("worker")
+	testing.expect(t, ok3 && m3 == .Worker)
+	_, ok4 := parse_subagent_mode("invalid_mode")
+	testing.expect(t, !ok4)
+
+	// Parallel safety classification: explore & worktree-worker subagents are parallel-safe; shared-cwd worker subagents are sequential
+	testing.expect(t, subagent_call_is_parallel_safe(Tool_Call{name = "subagent", arguments = `{"prompt":"check ui.odin"}`}))
+	testing.expect(t, subagent_call_is_parallel_safe(Tool_Call{name = "subagent", arguments = `{"prompt":"check ui.odin","mode":"explore"}`}))
+	testing.expect(t, !subagent_call_is_parallel_safe(Tool_Call{name = "subagent", arguments = `{"prompt":"edit ui.odin","mode":"worker"}`}))
+	testing.expect(t, subagent_call_is_parallel_safe(Tool_Call{name = "subagent", arguments = `{"prompt":"edit ui.odin","mode":"worker","worktree":true}`}))
+	testing.expect(t, !subagent_call_is_parallel_safe(Tool_Call{name = "subagents", arguments = `{"tasks":[]}`}))
+
+	// Sub-agent tool sets must never include recursive subagent/subagents tools
+	for tool in subagent_explore_tools() {
+		testing.expect(t, tool.name != "subagent" && tool.name != "subagents" && tool.name != "write" && tool.name != "edit" && tool.name != "bash")
+	}
+	for tool in subagent_worker_tools() {
+		testing.expect(t, tool.name != "subagent" && tool.name != "subagents")
+	}
+
+	// Guards: missing parent, recursion depth limit, empty prompt, invalid mode, empty batch
+	tools := default_tools()
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"hi"}`}, context.temp_allocator, nil)
+	testing.expect(t, is_err && strings.contains(out, "parent session"), out)
+
+	app: App
+	app.subagent_depth = SUBAGENT_MAX_DEPTH
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"hi"}`}, context.temp_allocator, &app)
+	testing.expect(t, is_err && strings.contains(out, "recursion limit"), out)
+
+	app.subagent_depth = 0
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"   "}`}, context.temp_allocator, &app)
+	testing.expect(t, is_err && strings.contains(out, "non-empty prompt"), out)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"hi","mode":"bogus"}`}, context.temp_allocator, &app)
+	testing.expect(t, is_err && strings.contains(out, "invalid subagent mode"), out)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagents", arguments = `{"tasks":[]}`}, context.temp_allocator, &app)
+	testing.expect(t, is_err && strings.contains(out, "non-empty tasks"), out)
+
+	// Usage propagation from child to parent preserves parent.stats.context_tokens
+	parent: App
+	parent.stats.context_tokens = 1234
+	child: App
+	child.parent_app = &parent
+	app_record_turn_usage(&child, Turn_Usage{input_tokens = 200, output_tokens = 50, cached_tokens = 100})
+	testing.expect_value(t, parent.total_tokens, i64(250))
+	testing.expect_value(t, parent.stats.total_input_tokens, i64(200))
+	testing.expect_value(t, parent.stats.total_output_tokens, i64(50))
+	testing.expect_value(t, parent.stats.total_cached_tokens, i64(100))
+	testing.expect_value(t, parent.stats.context_tokens, i64(1234))
+}
+
+@(test)
+test_tier2_tools_steering_subagent_cli_and_sessions :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_t2_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+
+	// 1. read(hashline=true) + edit(hashline) + stale-anchor rejection + replace_all
+	fpath, _ := filepath.join({tmp_dir, "sample.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(fpath, transmute([]byte)string("foo one\nbar two\nfoo three\nbar four\n"))
+
+	Read_HL_Args :: struct {
+		path:     string `json:"path"`,
+		hashline: bool   `json:"hashline"`,
+	}
+	rout, rerr := dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_HL_Args{path = fpath, hashline = true})}, context.temp_allocator)
+	testing.expect(t, !rerr, rout)
+	h2 := line_content_hash("bar two", context.temp_allocator)
+	h3 := line_content_hash("foo three", context.temp_allocator)
+	expected_l2 := strings.concatenate({"2:", h2, "|bar two"}, context.temp_allocator)
+	testing.expect(t, strings.contains(rout, expected_l2), rout)
+
+	// Stale hash must be rejected
+	Edit_HL_Args :: struct {
+		path:        string `json:"path"`,
+		old_text:    string `json:"old_text,omitempty"`,
+		new_text:    string `json:"new_text"`,
+		replace_all: bool   `json:"replace_all,omitempty"`,
+		start_line:  int    `json:"start_line,omitempty"`,
+		start_hash:  string `json:"start_hash,omitempty"`,
+		end_line:    int    `json:"end_line,omitempty"`,
+		end_hash:    string `json:"end_hash,omitempty"`,
+	}
+	bad_out, bad_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "edit", arguments = to_json(Edit_HL_Args{path = fpath, start_line = 2, start_hash = "000", new_text = "x"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, bad_err && strings.contains(bad_out, "stale anchor"), bad_out)
+
+	// Valid hashline multi-line range replacement
+	hl_out, hl_err := dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "edit",
+			arguments = to_json(Edit_HL_Args{path = fpath, start_line = 2, start_hash = h2, end_line = 3, end_hash = h3, new_text = "baz middle"}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !hl_err, hl_out)
+	testing.expect(t, strings.contains(hl_out, "hashline"), hl_out)
+
+	// replace_all across multiple matches
+	_ = os.write_entire_file(fpath, transmute([]byte)string("alpha x\nalpha y\nalpha z\n"))
+	ra_out, ra_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "edit", arguments = to_json(Edit_HL_Args{path = fpath, old_text = "alpha", new_text = "omega", replace_all = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !ra_err, ra_out)
+	testing.expect(t, strings.contains(ra_out, "3 replacements"), ra_out)
+	data_after, _ := os.read_entire_file(fpath, context.temp_allocator)
+	testing.expect_value(t, string(data_after), "omega x\nomega y\nomega z\n")
+
+	// 2. grep context lines & files_only
+	gfile, _ := filepath.join({tmp_dir, "ctx.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(gfile, transmute([]byte)string("l1\nl2\nNEEDLE\nl4\nl5\n"))
+	Grep_Ctx_Args :: struct {
+		path:       string `json:"path"`,
+		pattern:    string `json:"pattern"`,
+		context_n:  int    `json:"context,omitempty"`,
+		files_only: bool   `json:"files_only,omitempty"`,
+	}
+	gout, gerr := dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Ctx_Args{path = tmp_dir, pattern = "NEEDLE", context_n = 1})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !gerr, gout)
+	testing.expect(t, strings.contains(gout, "## ctx.txt"), gout)
+	testing.expect(t, strings.contains(gout, "2-l2"), gout)
+	testing.expect(t, strings.contains(gout, "3:NEEDLE"), gout)
+	testing.expect(t, strings.contains(gout, "4-l4"), gout)
+	fout, ferr := dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Ctx_Args{path = tmp_dir, pattern = "NEEDLE", files_only = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !ferr, fout)
+	testing.expect_value(t, fout, "ctx.txt")
+
+	// 3. bash cwd support
+	sub_dir, _ := filepath.join({tmp_dir, "sub"}, context.temp_allocator)
+	_ = os.make_directory_all(sub_dir)
+	Bash_Args :: struct {
+		command: string `json:"command"`,
+		cwd:     string `json:"cwd"`,
+	}
+	bout, berr := dispatch_tool(
+		tools,
+		Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "pwd", cwd = sub_dir})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !berr, bout)
+	testing.expect(t, strings.contains(bout, "sub"), bout)
+
+	// 4. Mid-turn steering drain (drains normal queued msgs, leaves slash commands for REPL)
+	s_app: App
+	s_app.turns = make([dynamic]Turn, 0, 8, context.temp_allocator)
+	s_app.queued_messages = make([dynamic]string, 0, 4, context.allocator)
+	defer {
+		app_clear_queued_messages(&s_app)
+		delete(s_app.queued_messages)
+	}
+	_ = app_enqueue_message(&s_app, "focus on tests first")
+	_ = app_enqueue_message(&s_app, "skip formatting")
+	_ = app_enqueue_message(&s_app, "/settings")
+	steered := drain_steering_messages(&s_app, context.temp_allocator)
+	testing.expect(t, steered)
+	testing.expect_value(t, len(s_app.turns), 1)
+	testing.expect(t, strings.contains(s_app.turns[0].text, "focus on tests first"))
+	testing.expect(t, strings.contains(s_app.turns[0].text, "skip formatting"))
+	testing.expect_value(t, app_queued_count(&s_app), 1) // "/settings" preserved
+
+	// 5. /subagent and /parallel slash command argument parsing
+	spec, serr := parse_subagent_slash_args("--worker --worktree --model gpt-4.1 --max-turns 8 fix bug", context.temp_allocator)
+	testing.expect_value(t, serr, "")
+	testing.expect_value(t, spec.mode, "worker")
+	testing.expect(t, spec.worktree)
+	testing.expect_value(t, spec.model, "gpt-4.1")
+	testing.expect_value(t, spec.max_turns, 8)
+	testing.expect_value(t, spec.prompt, "fix bug")
+
+	batch, perr := parse_parallel_slash_args("--model gemini-4-hydrogen inspect auth ;; inspect ui ;; inspect tools", context.temp_allocator)
+	testing.expect_value(t, perr, "")
+	testing.expect_value(t, len(batch.tasks), 3)
+	testing.expect_value(t, batch.tasks[0].model, "gemini-4-hydrogen")
+	testing.expect_value(t, batch.tasks[1].prompt, "inspect ui")
+
+	// 6. Session rewind + Markdown/HTML export
+	r_app: App
+	r_app.session_id = "test_sess"
+	r_app.model = "test-model"
+	r_app.cwd = tmp_dir
+	r_app.turns = make([dynamic]Turn, 0, 8, context.temp_allocator)
+	append(&r_app.turns, Turn{role = .User, text = "first question"})
+	append(&r_app.turns, Turn{role = .Assistant, text = "first answer"})
+	append(&r_app.turns, Turn{role = .User, text = "second question"})
+	append(&r_app.turns, Turn{role = .Assistant, text = "second answer"})
+	rem, rw_err := session_rewind_to_user_turn(&r_app, 1)
+	testing.expect_value(t, rw_err, "")
+	testing.expect_value(t, rem, 2)
+	testing.expect_value(t, len(r_app.turns), 2)
+
+	md_path, _ := filepath.join({tmp_dir, "out.md"}, context.temp_allocator)
+	html_path, _ := filepath.join({tmp_dir, "out.html"}, context.temp_allocator)
+	_, e1 := session_export_file(&r_app, md_path)
+	_, e2 := session_export_file(&r_app, html_path)
+	testing.expect_value(t, e1, "")
+	testing.expect_value(t, e2, "")
+	md_bytes, _ := os.read_entire_file(md_path, context.temp_allocator)
+	html_bytes, _ := os.read_entire_file(html_path, context.temp_allocator)
+	testing.expect(t, strings.contains(string(md_bytes), "first question"))
+	testing.expect(t, strings.contains(string(html_bytes), "<!DOCTYPE html>"))
+
+	// 7. Project-local .mimir/settings.json override (isolated via settings_apply_file to avoid touching user global settings)
+	proj_cfg_dir, _ := filepath.join({tmp_dir, ".mimir"}, context.temp_allocator)
+	_ = os.make_directory_all(proj_cfg_dir)
+	proj_cfg_file, _ := filepath.join({proj_cfg_dir, "settings.json"}, context.temp_allocator)
+	_ = os.write_entire_file(proj_cfg_file, transmute([]byte)string(`{"model":"proj-custom-model","max_turns":12}`))
+	p_app: App
+	p_app.cwd = tmp_dir
+	p_app.model = "global-model"
+	p_app.max_turns = 0
+	proj_path, proj_ok := project_settings_file_path(p_app.cwd, context.temp_allocator)
+	testing.expect(t, proj_ok && os.exists(proj_path))
+	applied := settings_apply_file(&p_app, proj_path, is_override = true)
+	testing.expect(t, applied)
+	testing.expect_value(t, p_app.model, "proj-custom-model")
+	testing.expect_value(t, p_app.max_turns, 12)
+	delete(p_app.model)
+}
+
+@(test)
+test_compact_read_and_grep_features :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_compact_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	sub_dir, _ := filepath.join({tmp_dir, "sub"}, context.temp_allocator)
+	_ = os.make_directory_all(sub_dir)
+
+	// Create a 350-line file to verify default read cap (300 lines) + inline comma/tail/raw selectors.
+	big_path, _ := filepath.join({tmp_dir, "big.txt"}, context.temp_allocator)
+	sb := strings.builder_make(context.temp_allocator)
+	for i := 1; i <= 350; i += 1 {
+		fmt.sbprintf(&sb, "line %d content\n", i)
+	}
+	_ = os.write_entire_file(big_path, transmute([]byte)strings.to_string(sb))
+
+	// Create two files with 15 matching lines each to test per-file cap and ';'-separated paths.
+	m1, _ := filepath.join({tmp_dir, "m1.txt"}, context.temp_allocator)
+	m2, _ := filepath.join({sub_dir, "m2.txt"}, context.temp_allocator)
+	mb1 := strings.builder_make(context.temp_allocator)
+	mb2 := strings.builder_make(context.temp_allocator)
+	for i := 1; i <= 15; i += 1 {
+		fmt.sbprintf(&mb1, "alpha_hit_%d\n", i)
+		fmt.sbprintf(&mb2, "beta_hit_%d\n", i)
+	}
+	_ = os.write_entire_file(m1, transmute([]byte)strings.to_string(mb1))
+	_ = os.write_entire_file(m2, transmute([]byte)strings.to_string(mb2))
+
+	tools := default_tools()
+	Path_Args :: struct {
+		path: string `json:"path"`,
+	}
+
+	// 1. Unbounded read defaults to DEFAULT_READ_LINES (300)
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = big_path})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "300: line 300 content"), out)
+	testing.expect(t, !strings.contains(out, "301: line 301 content"), out)
+	testing.expect(t, strings.contains(out, "[showing lines 1-300 of 350; use :301- to continue]"), out)
+
+	// 2. Single non-raw range adds 1 line before and 3 after (:50-52 => 49-55)
+	single_path := fmt.tprintf("%s:50-52", big_path)
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = single_path})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "49: line 49 content"), out)
+	testing.expect(t, strings.contains(out, "55: line 55 content"), out)
+	testing.expect(t, !strings.contains(out, "56: line 56 content"), out)
+
+	// 3. :raw range stays exact with no line prefixes
+	raw_path := fmt.tprintf("%s:50-51:raw", big_path)
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = raw_path})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "line 50 content\nline 51 content\n")
+
+	// 4. Inline comma ranges: "big.txt:2-3,349-350"
+	range_path := fmt.tprintf("%s:2-3,349-350", big_path)
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = range_path})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2: line 2 content"), out)
+	testing.expect(t, strings.contains(out, "...\n349: line 349 content"), out)
+	testing.expect(t, strings.contains(out, "350: line 350 content"), out)
+
+	// 5. Inline tail selector: "big.txt:-2"
+	tail_path := fmt.tprintf("%s:-2", big_path)
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = tail_path})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "349: line 349 content"), out)
+	testing.expect(t, strings.contains(out, "350: line 350 content"), out)
+	testing.expect(t, !strings.contains(out, "348: line 348 content"), out)
+
+	// 6. Directory read returns 2-level tree
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Path_Args{path = tmp_dir})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "sub/\n  m2.txt"), out)
+	testing.expect(t, strings.contains(out, "big.txt"), out)
+
+	// 7. Grep default regex alternation + ';'-separated paths + per-file cap (10/file) + trailer notice
+	Grep_Multi_Args :: struct {
+		path:    string `json:"path"`,
+		pattern: string `json:"pattern"`,
+	}
+	multi_path := fmt.tprintf("%s;%s", m1, m2)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Multi_Args{path = multi_path, pattern = "alpha_hit|beta_hit"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "10:alpha_hit_10"), out)
+	testing.expect(t, !strings.contains(out, "11:alpha_hit_11"), out)
+	testing.expect(t, strings.contains(out, "10:beta_hit_10"), out)
+	testing.expect(t, !strings.contains(out, "11:beta_hit_11"), out)
+	testing.expect(t, strings.contains(out, "More than 10 matches in"), out)
+
+	// 8. Single-file grep allows >10 matches (up to 50)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Multi_Args{path = m1, pattern = "alpha_hit"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "15:alpha_hit_15"), out)
+
+	// 9. Grep file:N-M range selector
+	ranged_grep_path := fmt.tprintf("%s:12-14", m1)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = to_json(Grep_Multi_Args{path = ranged_grep_path, pattern = "alpha_hit"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "12:alpha_hit_12"), out)
+	testing.expect(t, strings.contains(out, "14:alpha_hit_14"), out)
+	testing.expect(t, !strings.contains(out, "11:alpha_hit_11"), out)
+	testing.expect(t, !strings.contains(out, "15:alpha_hit_15"), out)
+}
+
+@(test)
+test_format_duration :: proc(t: ^testing.T) {
+	testing.expect_value(t, format_duration_short(0), "0ms")
+	testing.expect_value(t, format_duration_short(-5 * time.Millisecond), "0ms")
+	testing.expect_value(t, format_duration_short(420 * time.Millisecond), "420ms")
+	testing.expect_value(t, format_duration_short(2450 * time.Millisecond), "2.5s")
+	testing.expect_value(t, format_duration_short(65 * time.Second), "1m 05s")
+	testing.expect_value(t, format_duration_short(3665 * time.Second), "1h 01m 05s")
+
+	testing.expect_value(t, format_elapsed_live(0), "0.0s")
+	testing.expect_value(t, format_elapsed_live(420 * time.Millisecond), "0.4s")
+	testing.expect_value(t, format_elapsed_live(12300 * time.Millisecond), "12.3s")
+	testing.expect_value(t, format_elapsed_live(65 * time.Second), "1m 05s")
+}

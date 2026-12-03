@@ -1,0 +1,7 @@
+/mimir
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.pdb

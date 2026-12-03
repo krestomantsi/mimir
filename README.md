@@ -130,7 +130,7 @@ Measured on Linux (x86-64) running the same tool-use task across `mimir`, `pi` (
 | **pi** | 8.54s | 1253.5 ms | 155.3 MiB | 230 MiB (120 MiB Node.js + 110 MiB JS/deps) |
 | **opencode** | 12.32s | 757.5 ms | 483.8 MiB | 206 MiB (single bundled binary) |
 
-*Note: Most of the task wall-clock time is server-side LLM inference latency (which varies across runs); `mimir`'s lower total time comes from near-instant startup, lower harness overhead, and a smaller tool/prompt payload.*
+*Note: Dont take these benchmarks seriously. Most of the task wall-clock time is server-side LLM inference latency (which varies across runs); `mimir`'s lower total time comes from near-instant startup, lower harness overhead, and a smaller tool/prompt payload.*
 
 ## Files
 

@@ -1,7 +1,7 @@
 # mimir
 
 Minimal, GitHub Copilot (and eventually more) coding agent harness written in [Odin](https://odin-lang.org/), using only Odin's `core:` standard library and `vendor:curl` (system `libcurl` for HTTPS/TLS).
-This is mostly because I needed a harness that was minimal, with no js dependencies/runtime so i can easily run it on my rasberry-pi.
+This was made because I needed a harness that was minimal, with no js dependencies/runtime so i can easily run it on my rasberry-pi. Also for fun.
 
 ## Installation
 

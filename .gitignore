@@ -1,4 +1,6 @@
 /mimir
+/result
+/result-*
 *.o
 *.a
 *.so

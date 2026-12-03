@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  ODIN_VERSION: dev-2026-12
+
+jobs:
+  build:
+    name: Build & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Note: Odin does not currently support a native windows_arm64 target.
+        # Windows ARM64 devices can run the windows-amd64 binary via x64 emulation.
+        include:
+          - target: linux-amd64
+            os: linux
+            runner: ubuntu-latest
+            odin_asset: odin-linux-amd64-dev-2026-12.tar.gz
+            binary: mimir
+            archive_ext: tar.gz
+          - target: linux-arm64
+            os: linux
+            runner: ubuntu-24.04-arm
+            odin_asset: odin-linux-arm64-dev-2026-12.tar.gz
+            binary: mimir
+            archive_ext: tar.gz
+          - target: windows-amd64
+            os: windows
+            runner: windows-latest
+            odin_asset: odin-windows-amd64-dev-2026-12.zip
+            binary: mimir.exe
+            archive_ext: zip
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.os == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev zlib1g-dev
+
+      - name: Setup MSVC environment
+        if: matrix.os == 'windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install Odin (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/${ODIN_VERSION}/${{ matrix.odin_asset }}" \
+            -o "$RUNNER_TEMP/odin.tar.gz"
+          mkdir -p "$RUNNER_TEMP/odin"
+          tar -xzf "$RUNNER_TEMP/odin.tar.gz" -C "$RUNNER_TEMP/odin"
+          ODIN_DIR="$(dirname "$(find "$RUNNER_TEMP/odin" -maxdepth 2 -name odin -type f | head -n 1)")"
+          echo "$ODIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Install Odin (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $url = "https://github.com/odin-lang/Odin/releases/download/$env:ODIN_VERSION/${{ matrix.odin_asset }}"
+          $zip = "$env:RUNNER_TEMP\odin.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "$env:RUNNER_TEMP\odin" -Force
+          $odinExe = Get-ChildItem -Path "$env:RUNNER_TEMP\odin" -Filter "odin.exe" -Recurse -Depth 2 | Select-Object -First 1
+          Add-Content -Path $env:GITHUB_PATH -Value $odinExe.Directory.FullName
+
+      - name: Verify Odin
+        run: odin version
+
+      - name: Run unit tests
+        run: odin test .
+
+      - name: Build release binary
+        run: odin build . -out:${{ matrix.binary }} -o:speed
+
+      - name: Smoke test binary (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          ./mimir help >/dev/null
+          ./mimir system-prompt >/dev/null
+          ./mimir settings >/dev/null
+
+      - name: Smoke test binary (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          .\mimir.exe help | Out-Null
+          .\mimir.exe system-prompt | Out-Null
+          .\mimir.exe settings | Out-Null
+
+      - name: Package artifact (Linux)
+        if: matrix.os == 'linux'
+        run: |
+          mkdir -p dist
+          tar -czf "dist/mimir-${{ matrix.target }}.tar.gz" mimir LICENSE README.md
+          (cd dist && sha256sum "mimir-${{ matrix.target }}.tar.gz" > "mimir-${{ matrix.target }}.tar.gz.sha256")
+
+      - name: Package artifact (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $archive = "dist\mimir-${{ matrix.target }}.zip"
+          Compress-Archive -Path mimir.exe, LICENSE, README.md -DestinationPath $archive -Force
+          $hash = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLower()
+          "$hash  mimir-${{ matrix.target }}.zip" | Set-Content -Path "$archive.sha256" -NoNewline
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mimir-${{ matrix.target }}
+          path: dist/*
+
+  nix:
+    name: Nix Build (x86_64-linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      - name: Build Nix package
+        run: |
+          nix-build
+          ./result/bin/mimir help >/dev/null

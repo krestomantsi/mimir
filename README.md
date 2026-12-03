@@ -3,7 +3,62 @@
 Minimal, GitHub Copilot (and eventually more) coding agent harness written in [Odin](https://odin-lang.org/), using only Odin's `core:` standard library and `vendor:curl` (system `libcurl` for HTTPS/TLS).
 This is mostly because I needed a harness that was minimal, with no js dependencies/runtime so i can easily run it on my rasberry-pi.
 
-## Build
+## Installation
+
+### Prebuilt Binaries
+
+Download the latest archive for your platform from [GitHub Releases](https://github.com/krestomantsi/mimir/releases):
+
+| Platform | Architecture | Archive |
+| :--- | :--- | :--- |
+| **Linux** | x86_64 (`amd64`) | `mimir-linux-amd64.tar.gz` |
+| **Linux** | ARM64 (`aarch64`, e.g. Raspberry Pi) | `mimir-linux-arm64.tar.gz` |
+| **Windows** | x86_64 (`amd64`)* | `mimir-windows-amd64.zip` |
+
+*\*Odin does not currently have a native `windows_arm64` target; Windows on ARM64 runs the `windows-amd64` binary via x64 emulation.*
+
+**Linux** (requires system `libcurl` and `zlib` at runtime):
+
+```sh
+tar -xzf mimir-linux-amd64.tar.gz   # or mimir-linux-arm64.tar.gz
+install -Dm755 mimir ~/.local/bin/mimir
+```
+
+**Windows** (self-contained `mimir.exe`, no external `libcurl.dll` needed):
+
+Extract `mimir-windows-amd64.zip` and add the folder containing `mimir.exe` to your `PATH`.
+
+### Nix
+
+Build from a local clone:
+
+```sh
+nix-build
+./result/bin/mimir
+```
+
+Install into your user profile:
+
+```sh
+nix-env -if .
+```
+
+Or use it in your NixOS / Home Manager configuration:
+
+```nix
+let
+  mimir = import (builtins.fetchTarball "https://github.com/krestomantsi/mimir/archive/main.tar.gz") {
+    inherit pkgs;
+  };
+in
+{
+  environment.systemPackages = [ mimir ];
+}
+```
+
+### Build from Source
+
+Requires [Odin](https://odin-lang.org/). On Linux, also install `libcurl` and `zlib` development packages (e.g. `libcurl4-openssl-dev zlib1g-dev` on Debian/Ubuntu).
 
 ```sh
 # Linux / macOS
@@ -11,6 +66,13 @@ odin build . -out:mimir -o:speed
 
 # Windows (links vendor:curl's bundled static libs; no external libcurl.dll needed)
 odin build . -out:mimir.exe -o:speed
+```
+
+Or enter a development shell with Nix:
+
+```sh
+nix-shell
+odin build . -out:mimir -o:speed
 ```
 
 ## Usage

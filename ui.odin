@@ -58,9 +58,10 @@ UI_State :: struct {
 	cursor_drawn:    bool,
 	cursor_on:       bool,
 	last_blink_ns:   i64,
-	footer_active:   bool,
-	footer_rows:     int,
-	footer_cols:     int,
+	footer_active:     bool,
+	footer_rows:       int,
+	footer_cols:       int,
+	footer_last_frame: string,
 	task_running:    bool,
 	task_start_tick: time.Tick,
 	live_tool_shown: bool,
@@ -85,6 +86,10 @@ ui_destroy :: proc(ui: ^UI_State) {
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
 		ui.md_code_lang = ""
+	}
+	if len(ui.footer_last_frame) > 0 {
+		delete(ui.footer_last_frame, context.allocator)
+		ui.footer_last_frame = ""
 	}
 }
 
@@ -927,7 +932,7 @@ ui_single_line_preview :: proc(s: string, allocator := context.temp_allocator) -
 
 // Render the pinned 2-row live input footer at the bottom of the terminal while a task runs.
 // Caller must hold app.ui.mu.
-ui_render_task_footer_locked :: proc(app: ^App) {
+ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	ui := &app.ui
 	if !ui.footer_active || !ui.is_tty {
 		return
@@ -1016,38 +1021,64 @@ ui_render_task_footer_locked :: proc(app: ^App) {
 	visible_draft := strings.to_string(vb)
 	cursor_in_win := clamp(before_runes - win_start, 0, avail)
 
-	// Draw footer without disturbing cursor position in the scrolling output region.
-	fmt.print("\x1b7") // DECSC save cursor in scroll region
-	fmt.printf("\x1b[%d;1H\x1b[2K%s%s%s%s%s", rows - 1, ANSI_BG_DARK, ANSI_FG_GRAY, header_text, hpad, ANSI_RESET)
-	// Render draft with an inline reverse-video cursor cell so the user sees their live caret while typing.
-	fmt.printf("\x1b[%d;1H\x1b[2K%s%s%s%s", rows, ANSI_CYAN, ANSI_BOLD, prefix, ANSI_RESET)
+	// Build footer content into a single buffer so we can skip unchanged timer ticks
+	// and emit the entire frame atomically.
+	body := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s%s%s\x1b[K", rows - 1, ANSI_BG_DARK, ANSI_FG_GRAY, header_text, hpad, ANSI_RESET)
+	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s%s", rows, ANSI_CYAN, ANSI_BOLD, prefix, ANSI_RESET)
 	if len(visible_draft) == 0 {
-		fmt.printf("%s%s(type to queue…)%s", ANSI_DIM, ANSI_ITALIC, ANSI_RESET)
+		fmt.sbprintf(&body, "%s%s(type to queue…)%s", ANSI_DIM, ANSI_ITALIC, ANSI_RESET)
 	} else {
-		// Split visible_draft at cursor_in_win rune to highlight cursor position.
-		i := 0
-		drawn_caret := false
-		for r in visible_draft {
-			if i == cursor_in_win {
-				fmt.printf("\x1b[7m%r\x1b[27m", r)
-				drawn_caret = true
-			} else {
-				fmt.printf("%r", r)
+		// Split visible_draft at cursor_in_win rune to highlight cursor position in bulk slices.
+		caret_byte := -1
+		caret_end := len(visible_draft)
+		ri := 0
+		for _, byte_off in visible_draft {
+			if ri == cursor_in_win {
+				caret_byte = byte_off
+			} else if ri == cursor_in_win + 1 {
+				caret_end = byte_off
+				break
 			}
-			i += 1
+			ri += 1
 		}
-		if !drawn_caret {
-			fmt.print("\x1b[7m \x1b[27m")
+		if caret_byte >= 0 {
+			if caret_byte > 0 {
+				strings.write_string(&body, visible_draft[:caret_byte])
+			}
+			fmt.sbprintf(&body, "\x1b[7m%s\x1b[27m", visible_draft[caret_byte:caret_end])
+			if caret_end < len(visible_draft) {
+				strings.write_string(&body, visible_draft[caret_end:])
+			}
+		} else {
+			strings.write_string(&body, visible_draft)
+			strings.write_string(&body, "\x1b[7m \x1b[27m")
 		}
 	}
-	fmt.print("\x1b8") // DECRC restore cursor back into scroll region
+	strings.write_string(&body, "\x1b[K")
+
+	frame_body := strings.to_string(body)
+	if skip_if_unchanged && frame_body == ui.footer_last_frame {
+		return
+	}
+	if len(ui.footer_last_frame) > 0 {
+		delete(ui.footer_last_frame, context.allocator)
+	}
+	ui.footer_last_frame = strings.clone(frame_body, context.allocator)
+
+	// Draw footer in a single synchronized write without disturbing cursor position in the scroll region.
+	out := strings.builder_make(context.temp_allocator)
+	strings.write_string(&out, "\x1b[?2026h\x1b[?25l\x1b7")
+	strings.write_string(&out, frame_body)
+	strings.write_string(&out, "\x1b8\x1b[?25h\x1b[?2026l")
+	fmt.print(strings.to_string(out))
 	_ = os.flush(os.stdout)
 }
 
-ui_refresh_task_footer :: proc(app: ^App) {
+ui_refresh_task_footer :: proc(app: ^App, skip_if_unchanged := false) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
-	ui_render_task_footer_locked(app)
+	ui_render_task_footer_locked(app, skip_if_unchanged)
 }
 
 ui_queue_notice :: proc(app: ^App, msg: string, queue_len: int) {

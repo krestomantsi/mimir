@@ -518,22 +518,36 @@ sanitize_pasted_bytes :: proc(raw: []byte, allocator := context.temp_allocator) 
 render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Editor_Render_State) {
 	cols := max(terminal_columns(), 1)
 
-	// Move cursor back up to the prompt start row, column 0, and clear everything below.
-	if state.cursor_row > 0 {
-		fmt.printf("\x1b[%dA", state.cursor_row)
-	}
-	fmt.print("\r\x1b[J")
+	out := strings.builder_make(context.temp_allocator)
+	// Synchronized update + hide cursor during redraw to eliminate flicker.
+	strings.write_string(&out, "\x1b[?2026h\x1b[?25l")
 
-	// Print prompt + buffer (normalize '\t' to 4 spaces visually; '\n' prints as real newline).
-	fmt.printf("%s%s>%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
-	for b in buf {
-		if b == '\r' {
-			continue
-		} else if b == '\t' {
-			fmt.print("    ")
-		} else {
-			fmt.printf("%c", b)
+	// Move cursor back up to the prompt start row, column 0.
+	if state.cursor_row > 0 {
+		fmt.sbprintf(&out, "\x1b[%dA", state.cursor_row)
+	}
+	strings.write_string(&out, "\r")
+
+	// Print prompt + buffer in bulk chunks, clearing each line's tail before '\n'
+	// instead of wiping the whole area upfront with \x1b[J.
+	fmt.sbprintf(&out, "%s%s>%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
+	chunk_start := 0
+	for i := 0; i < len(buf); i += 1 {
+		b := buf[i]
+		if b == '\r' || b == '\t' || b == '\n' {
+			if i > chunk_start {
+				strings.write_bytes(&out, buf[chunk_start:i])
+			}
+			if b == '\t' {
+				strings.write_string(&out, "    ")
+			} else if b == '\n' {
+				strings.write_string(&out, "\x1b[K\n")
+			}
+			chunk_start = i + 1
 		}
+	}
+	if len(buf) > chunk_start {
+		strings.write_bytes(&out, buf[chunk_start:])
 	}
 
 	prompt_len :: 2 // "> "
@@ -542,7 +556,7 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 
 	if cursor >= len(buf) && pending_wrap {
 		// Force terminal out of pending-wrap onto column 0 of the next row.
-		fmt.print(" \b")
+		strings.write_string(&out, " \b")
 		end_row += 1
 		buf_rows = end_row + 1
 	}
@@ -553,21 +567,27 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 	if len(hint) > 0 {
 		hint_cells := utf8_rune_count(transmute([]byte)hint)
 		hint_rows := max((hint_cells + cols - 1) / cols, 1)
-		fmt.printf("\n%s%s%s", ANSI_DIM, hint, ANSI_RESET)
+		fmt.sbprintf(&out, "\x1b[K\n%s%s%s", ANSI_DIM, hint, ANSI_RESET)
 		cur_phys_row = end_row + hint_rows
 		total_rows = buf_rows + hint_rows
 	}
 
+	// Clear from end of new content to end of screen (handles both line tail and any
+	// leftover rows from a previously taller buffer or dismissed completion hint).
+	strings.write_string(&out, "\x1b[J")
+
 	// Move from cur_phys_row up to cursor_row, then to 1-indexed column (cursor_col + 1).
 	if cur_phys_row > cursor_row {
-		fmt.printf("\x1b[%dA", cur_phys_row - cursor_row)
+		fmt.sbprintf(&out, "\x1b[%dA", cur_phys_row - cursor_row)
 	} else if cur_phys_row < cursor_row {
-		fmt.printf("\x1b[%dB", cursor_row - cur_phys_row)
+		fmt.sbprintf(&out, "\x1b[%dB", cursor_row - cur_phys_row)
 	}
-	fmt.printf("\r\x1b[%dG", cursor_col + 1)
+	fmt.sbprintf(&out, "\r\x1b[%dG", cursor_col + 1)
+	strings.write_string(&out, "\x1b[?25h\x1b[?2026l")
 
 	state.cursor_row = cursor_row
 	state.total_rows = total_rows
+	fmt.print(strings.to_string(out))
 	_ = os.flush(os.stdout)
 }
 
@@ -1196,6 +1216,10 @@ task_footer_end :: proc(app: ^App) {
 	fmt.print("\x1b[r")
 	fmt.print("\x1b8")
 	app.ui.footer_active = false
+	if len(app.ui.footer_last_frame) > 0 {
+		delete(app.ui.footer_last_frame, context.allocator)
+		app.ui.footer_last_frame = ""
+	}
 	_ = os.flush(os.stdout)
 }
 
@@ -1208,7 +1232,7 @@ task_input_reader_proc :: proc(t: ^thread.Thread) {
 			if time.tick_since(last_timer_refresh) >= 100 * time.Millisecond {
 				last_timer_refresh = time.tick_now()
 				if !sync.atomic_load(&app.task_capture.stop) {
-					ui_refresh_task_footer(app)
+					ui_refresh_task_footer(app, skip_if_unchanged = true)
 					free_all(context.temp_allocator)
 				}
 			}

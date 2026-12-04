@@ -185,6 +185,15 @@ read_stdin_byte :: proc() -> (b: byte, ok: bool) {
 }
 
 @(private = "file")
+read_stdin_byte_or_resize :: proc() -> (b: byte, ok: bool, resized: bool) {
+	if g_stdin_unget_has {
+		g_stdin_unget_has = false
+		return g_stdin_unget_byte, true, false
+	}
+	return platform_read_byte_or_resize()
+}
+
+@(private = "file")
 read_nonblock_byte :: proc(timeout_ms: int = 0) -> (b: byte, ok: bool) {
 	if g_stdin_unget_has {
 		g_stdin_unget_has = false
@@ -404,6 +413,7 @@ utf8_rune_count :: proc(buf: []byte) -> int {
 Editor_Render_State :: struct {
 	cursor_row: int, // 0-indexed visual row of cursor relative to prompt start row
 	total_rows: int, // total visual rows currently rendered (including prompt/buffer and optional hint)
+	last_cols:  int, // terminal column count used for the previous render
 }
 
 @(private = "file")
@@ -517,14 +527,19 @@ sanitize_pasted_bytes :: proc(raw: []byte, allocator := context.temp_allocator) 
 @(private = "file")
 render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Editor_Render_State) {
 	cols := max(terminal_columns(), 1)
+	prompt_len :: 2 // "> "
+	end_row, _, cursor_row, cursor_col, pending_wrap := measure_multiline_layout(buf, cursor, prompt_len, cols)
 
 	out := strings.builder_make(context.temp_allocator)
 	// Synchronized update + hide cursor during redraw to eliminate flicker.
 	strings.write_string(&out, "\x1b[?2026h\x1b[?25l")
 
 	// Move cursor back up to the prompt start row, column 0.
-	if state.cursor_row > 0 {
-		fmt.sbprintf(&out, "\x1b[%dA", state.cursor_row)
+	// If the terminal width changed since the last render, modern terminals reflowed
+	// the prompt to `cols`, so use the reflowed cursor_row instead of the stale count.
+	move_up := cursor_row if (state.last_cols > 0 && state.last_cols != cols) else state.cursor_row
+	if move_up > 0 {
+		fmt.sbprintf(&out, "\x1b[%dA", move_up)
 	}
 	strings.write_string(&out, "\r")
 
@@ -550,8 +565,6 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 		strings.write_bytes(&out, buf[chunk_start:])
 	}
 
-	prompt_len :: 2 // "> "
-	end_row, _, cursor_row, cursor_col, pending_wrap := measure_multiline_layout(buf, cursor, prompt_len, cols)
 	buf_rows := end_row + 1
 
 	if cursor >= len(buf) && pending_wrap {
@@ -587,6 +600,7 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 
 	state.cursor_row = cursor_row
 	state.total_rows = total_rows
+	state.last_cols = cols
 	fmt.print(strings.to_string(out))
 	_ = os.flush(os.stdout)
 }
@@ -833,7 +847,11 @@ line_editor_read_line :: proc(app: ^App, ed: ^Line_Editor, allocator := context.
 	render_editor_line(buf[:], cursor, hint, &render_state)
 
 	for {
-		b, rok := read_stdin_byte()
+		b, rok, resized := read_stdin_byte_or_resize()
+		if resized {
+			render_editor_line(buf[:], cursor, hint, &render_state)
+			continue
+		}
 		if !rok {
 			finish_editor_render(buf[:], &render_state)
 			return "", false
@@ -1181,6 +1199,7 @@ task_footer_begin :: proc(app: ^App) {
 	if !platform_supports_footer() {
 		return
 	}
+	_ = platform_consume_resize()
 	rows, cols := terminal_size()
 	if rows < 6 || cols < 20 {
 		return
@@ -1188,6 +1207,7 @@ task_footer_begin :: proc(app: ^App) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	app.ui.footer_active = true
+	app.ui.footer_suspended = false
 	app.ui.footer_rows = rows
 	app.ui.footer_cols = cols
 	// Reserve 2 bottom rows via DECSTBM scroll region (1..H-2).
@@ -1208,14 +1228,28 @@ task_footer_end :: proc(app: ^App) {
 	if !app.ui.footer_active {
 		return
 	}
-	rows := app.ui.footer_rows
-	// Save cursor, clear footer rows, reset scroll region to full screen, restore cursor.
-	fmt.print("\x1b7")
-	fmt.printf("\x1b[%d;1H\x1b[2K", rows - 1)
-	fmt.printf("\x1b[%d;1H\x1b[2K", rows)
-	fmt.print("\x1b[r")
-	fmt.print("\x1b8")
+	old_rows := app.ui.footer_rows
+	cur_rows, _ := terminal_size()
+	// Save cursor, clear footer rows (current and any stale rows still in viewport),
+	// reset scroll region to full screen, restore cursor.
+	out := strings.builder_make(context.temp_allocator)
+	strings.write_string(&out, "\x1b[?2026h\x1b[?25l\x1b7")
+	if !app.ui.footer_suspended {
+		if cur_rows >= 2 {
+			fmt.sbprintf(&out, "\x1b[%d;1H\x1b[2K\x1b[%d;1H\x1b[2K", cur_rows - 1, cur_rows)
+		}
+		if old_rows != cur_rows && old_rows >= 2 {
+			for r in ([2]int{old_rows - 1, old_rows}) {
+				if r >= 1 && r <= cur_rows && r != cur_rows - 1 && r != cur_rows {
+					fmt.sbprintf(&out, "\x1b[%d;1H\x1b[2K", r)
+				}
+			}
+		}
+	}
+	strings.write_string(&out, "\x1b[r\x1b8\x1b[?25h\x1b[?2026l")
+	fmt.print(strings.to_string(out))
 	app.ui.footer_active = false
+	app.ui.footer_suspended = false
 	if len(app.ui.footer_last_frame) > 0 {
 		delete(app.ui.footer_last_frame, context.allocator)
 		app.ui.footer_last_frame = ""
@@ -1229,7 +1263,7 @@ task_input_reader_proc :: proc(t: ^thread.Thread) {
 	last_timer_refresh := time.tick_now()
 	for !sync.atomic_load(&app.task_capture.stop) {
 		if !platform_poll_stdin(25) {
-			if time.tick_since(last_timer_refresh) >= 100 * time.Millisecond {
+			if platform_has_resize() || time.tick_since(last_timer_refresh) >= 100 * time.Millisecond {
 				last_timer_refresh = time.tick_now()
 				if !sync.atomic_load(&app.task_capture.stop) {
 					ui_refresh_task_footer(app, skip_if_unchanged = true)
@@ -1242,6 +1276,9 @@ task_input_reader_proc :: proc(t: ^thread.Thread) {
 			break
 		}
 		task_input_drain_stdin(app)
+		if platform_has_resize() {
+			ui_refresh_task_footer(app, skip_if_unchanged = false)
+		}
 		last_timer_refresh = time.tick_now()
 		free_all(context.temp_allocator)
 	}

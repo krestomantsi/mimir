@@ -1,6 +1,7 @@
 #+build !windows
 package mimir
 
+import "base:intrinsics"
 import "core:c"
 import "core:os"
 import "core:sys/posix"
@@ -32,6 +33,22 @@ Platform_Term_State :: struct {
 
 @(private = "file")
 g_platform_sigint_app: rawptr
+
+@(private = "file")
+g_platform_resized: bool
+
+@(private = "file")
+on_sigwinch_posix :: proc "c" (_: posix.Signal) {
+	intrinsics.atomic_store(&g_platform_resized, true)
+}
+
+platform_consume_resize :: proc() -> bool {
+	return intrinsics.atomic_exchange(&g_platform_resized, false)
+}
+
+platform_has_resize :: proc() -> bool {
+	return intrinsics.atomic_load(&g_platform_resized)
+}
 
 @(private = "file")
 on_sigint_posix :: proc "c" (_: posix.Signal) {
@@ -69,6 +86,11 @@ platform_install_sigint :: proc(app: ^App) {
 	sa: posix.sigaction_t
 	sa.sa_handler = on_sigint_posix
 	posix.sigaction(.SIGINT, &sa, nil)
+
+	sa_winch: posix.sigaction_t
+	sa_winch.sa_handler = on_sigwinch_posix
+	// SIGWINCH is 28 on Linux and macOS/BSD (not in Odin's strict POSIX.1 Signal enum).
+	posix.sigaction(posix.Signal(28), &sa_winch, nil)
 }
 
 platform_clear_sigint :: proc() {
@@ -128,6 +150,29 @@ platform_read_byte_blocking :: proc() -> (b: byte, ok: bool) {
 			continue
 		}
 		return 0, false
+	}
+}
+
+platform_read_byte_or_resize :: proc() -> (b: byte, ok: bool, resized: bool) {
+	if platform_consume_resize() {
+		return 0, false, true
+	}
+	buf: [1]byte
+	for {
+		n := posix.read(posix.FD(0), &buf[0], 1)
+		if n == 1 {
+			return buf[0], true, false
+		}
+		if n == 0 {
+			return 0, false, false
+		}
+		if posix.get_errno() == .EINTR {
+			if platform_consume_resize() {
+				return 0, false, true
+			}
+			continue
+		}
+		return 0, false, false
 	}
 }
 

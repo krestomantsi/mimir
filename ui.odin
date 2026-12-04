@@ -59,6 +59,7 @@ UI_State :: struct {
 	cursor_on:       bool,
 	last_blink_ns:   i64,
 	footer_active:     bool,
+	footer_suspended:  bool,
 	footer_rows:       int,
 	footer_cols:       int,
 	footer_last_frame: string,
@@ -937,8 +938,39 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	if !ui.footer_active || !ui.is_tty {
 		return
 	}
-	rows := ui.footer_rows
-	cols := max(ui.footer_cols, 20)
+	cur_rows, cur_cols := terminal_size()
+	resized := platform_consume_resize()
+	old_rows := ui.footer_rows
+	size_changed := resized || cur_rows != ui.footer_rows || cur_cols != ui.footer_cols
+
+	if cur_rows < 6 || cur_cols < 20 {
+		if !ui.footer_suspended {
+			out := strings.builder_make(context.temp_allocator)
+			strings.write_string(&out, "\x1b[?2026h\x1b[?25l\x1b7")
+			if old_rows >= 2 {
+				for r in ([2]int{old_rows - 1, old_rows}) {
+					if r >= 1 && r <= cur_rows {
+						fmt.sbprintf(&out, "\x1b[%d;1H\x1b[2K", r)
+					}
+				}
+			}
+			strings.write_string(&out, "\x1b[r\x1b8\x1b[?25h\x1b[?2026l")
+			fmt.print(strings.to_string(out))
+			_ = os.flush(os.stdout)
+			ui.footer_suspended = true
+		}
+		ui.footer_rows = cur_rows
+		ui.footer_cols = cur_cols
+		if len(ui.footer_last_frame) > 0 {
+			delete(ui.footer_last_frame, context.allocator)
+			ui.footer_last_frame = ""
+		}
+		return
+	}
+
+	needs_relayout := size_changed || ui.footer_suspended
+	rows := cur_rows
+	cols := cur_cols
 
 	// Snapshot queue state under queue_mu (always lock ui.mu -> queue_mu to prevent deadlock).
 	sync.mutex_lock(&app.queue_mu)
@@ -985,9 +1017,7 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 			cnt += 1
 		}
 		header_text = strings.to_string(b)
-		header_cells = cnt + 1
 	}
-	hpad := strings.repeat(" ", max(cols - header_cells, 0), context.temp_allocator)
 
 	// Row H: live input prompt "> " + scrollable window around cursor so long drafts never wrap footer
 	prefix :: "queue> "
@@ -1024,10 +1054,25 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	// Build footer content into a single buffer so we can skip unchanged timer ticks
 	// and emit the entire frame atomically.
 	body := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s%s%s\x1b[K", rows - 1, ANSI_BG_DARK, ANSI_FG_GRAY, header_text, hpad, ANSI_RESET)
+	// Use \x1b[K while ANSI_BG_DARK is active so the background fills to the right margin
+	// without writing a character into the last column (which can wrap on narrow/resize races).
+	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s\x1b[K%s", rows - 1, ANSI_BG_DARK, ANSI_FG_GRAY, header_text, ANSI_RESET)
 	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s%s", rows, ANSI_CYAN, ANSI_BOLD, prefix, ANSI_RESET)
 	if len(visible_draft) == 0 {
-		fmt.sbprintf(&body, "%s%s(type to queue…)%s", ANSI_DIM, ANSI_ITALIC, ANSI_RESET)
+		placeholder := "(type to queue…)"
+		if utf8_rune_count(transmute([]byte)placeholder) > avail {
+			pb := strings.builder_make(context.temp_allocator)
+			cnt := 0
+			for r in placeholder {
+				if cnt >= avail {
+					break
+				}
+				strings.write_rune(&pb, r)
+				cnt += 1
+			}
+			placeholder = strings.to_string(pb)
+		}
+		fmt.sbprintf(&body, "%s%s%s%s", ANSI_DIM, ANSI_ITALIC, placeholder, ANSI_RESET)
 	} else {
 		// Split visible_draft at cursor_in_win rune to highlight cursor position in bulk slices.
 		caret_byte := -1
@@ -1058,7 +1103,7 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	strings.write_string(&body, "\x1b[K")
 
 	frame_body := strings.to_string(body)
-	if skip_if_unchanged && frame_body == ui.footer_last_frame {
+	if !needs_relayout && skip_if_unchanged && frame_body == ui.footer_last_frame {
 		return
 	}
 	if len(ui.footer_last_frame) > 0 {
@@ -1066,11 +1111,25 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	}
 	ui.footer_last_frame = strings.clone(frame_body, context.allocator)
 
-	// Draw footer in a single synchronized write without disturbing cursor position in the scroll region.
+	// Draw footer in a single synchronized write with auto-wrap disabled (\x1b[?7l)
+	// so a mid-drag shrink race can never wrap a footer row and scroll the terminal.
 	out := strings.builder_make(context.temp_allocator)
-	strings.write_string(&out, "\x1b[?2026h\x1b[?25l\x1b7")
+	strings.write_string(&out, "\x1b[?2026h\x1b[?25l\x1b7\x1b[?7l")
+	if needs_relayout {
+		if !ui.footer_suspended && old_rows >= 2 {
+			for r in ([2]int{old_rows - 1, old_rows}) {
+				if r >= 1 && r <= rows && r != rows - 1 && r != rows {
+					fmt.sbprintf(&out, "\x1b[%d;1H\x1b[2K", r)
+				}
+			}
+		}
+		fmt.sbprintf(&out, "\x1b[1;%dr", rows - 2)
+		ui.footer_rows = rows
+		ui.footer_cols = cols
+		ui.footer_suspended = false
+	}
 	strings.write_string(&out, frame_body)
-	strings.write_string(&out, "\x1b8\x1b[?25h\x1b[?2026l")
+	strings.write_string(&out, "\x1b[?7h\x1b8\x1b[?25h\x1b[?2026l")
 	fmt.print(strings.to_string(out))
 	_ = os.flush(os.stdout)
 }

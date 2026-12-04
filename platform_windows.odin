@@ -19,6 +19,17 @@ Platform_Term_State :: struct {
 g_platform_sigint_app: rawptr
 
 @(private = "file")
+g_platform_resized: bool
+
+platform_consume_resize :: proc() -> bool {
+	return intrinsics.atomic_exchange(&g_platform_resized, false)
+}
+
+platform_has_resize :: proc() -> bool {
+	return intrinsics.atomic_load(&g_platform_resized)
+}
+
+@(private = "file")
 g_win_orig_out_mode: win.DWORD
 @(private = "file")
 g_win_orig_out_valid: bool
@@ -218,7 +229,7 @@ platform_raw_begin :: proc(keep_isig: bool, nonblocking: bool) -> (saved: Platfo
 	saved.stdin_mode = mode
 	saved.valid = true
 
-	raw := mode & ~(win.ENABLE_ECHO_INPUT | win.ENABLE_LINE_INPUT | win.ENABLE_VIRTUAL_TERMINAL_INPUT)
+	raw := (mode & ~(win.ENABLE_ECHO_INPUT | win.ENABLE_LINE_INPUT | win.ENABLE_VIRTUAL_TERMINAL_INPUT)) | win.ENABLE_WINDOW_INPUT
 	if keep_isig {
 		raw |= win.ENABLE_PROCESSED_INPUT
 	} else {
@@ -313,17 +324,17 @@ win_translate_key_event :: proc(ke: win.KEY_EVENT_RECORD) {
 }
 
 @(private = "file")
-win_read_next_byte :: proc(blocking: bool, timeout_ms: int) -> (b: byte, ok: bool) {
+win_read_next_byte :: proc(blocking: bool, timeout_ms: int, stop_on_resize: bool) -> (b: byte, ok: bool, resized: bool) {
 	sync.mutex_lock(&g_win_key_mu)
 	defer sync.mutex_unlock(&g_win_key_mu)
 
 	if b, ok = win_key_pop(); ok {
-		return b, true
+		return b, true, false
 	}
 
 	in_h := win.GetStdHandle(win.STD_INPUT_HANDLE)
 	if in_h == nil || in_h == win.INVALID_HANDLE_VALUE {
-		return 0, false
+		return 0, false, false
 	}
 
 	first_wait := true
@@ -332,33 +343,46 @@ win_read_next_byte :: proc(blocking: bool, timeout_ms: int) -> (b: byte, ok: boo
 			wait_ms := win.DWORD(max(timeout_ms, 0)) if first_wait else win.DWORD(0)
 			first_wait = false
 			if win.WaitForSingleObject(in_h, wait_ms) != win.WAIT_OBJECT_0 {
-				return 0, false
+				return 0, false, false
 			}
 		}
 
 		rec: win.INPUT_RECORD
 		read_count: win.DWORD
 		if !win.ReadConsoleInputW(in_h, &rec, 1, &read_count) || read_count == 0 {
-			return 0, false
+			return 0, false, false
 		}
 		if rec.EventType == .KEY_EVENT {
 			win_translate_key_event(rec.Event.KeyEvent)
 			if b, ok = win_key_pop(); ok {
-				return b, true
+				return b, true, false
 			}
+		} else if rec.EventType == .WINDOW_BUFFER_SIZE_EVENT {
+			if stop_on_resize {
+				return 0, false, true
+			}
+			intrinsics.atomic_store(&g_platform_resized, true)
 		}
 		if !blocking {
 			// Check if more queued console events are immediately ready.
 			num_events: win.DWORD
 			if !win.GetNumberOfConsoleInputEvents(in_h, &num_events) || num_events == 0 {
-				return 0, false
+				return 0, false, false
 			}
 		}
 	}
 }
 
 platform_read_byte_blocking :: proc() -> (b: byte, ok: bool) {
-	return win_read_next_byte(true, 0)
+	b, ok, _ = win_read_next_byte(true, 0, false)
+	return
+}
+
+platform_read_byte_or_resize :: proc() -> (b: byte, ok: bool, resized: bool) {
+	if platform_consume_resize() {
+		return 0, false, true
+	}
+	return win_read_next_byte(true, 0, true)
 }
 
 platform_poll_stdin :: proc(timeout_ms: int) -> bool {
@@ -376,7 +400,8 @@ platform_poll_stdin :: proc(timeout_ms: int) -> bool {
 }
 
 platform_read_byte_nonblock :: proc(timeout_ms: int = 0) -> (b: byte, ok: bool) {
-	return win_read_next_byte(false, timeout_ms)
+	b, ok, _ = win_read_next_byte(false, timeout_ms, false)
+	return
 }
 
 @(private = "file")

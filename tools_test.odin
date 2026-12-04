@@ -7,6 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import curl "vendor:curl"
 
 @(private = "file")
 to_json :: proc(v: any) -> string {
@@ -236,13 +237,15 @@ test_paste_sanitization_and_multiline_layout :: proc(t: ^testing.T) {
 
 @(test)
 test_retry_and_backoff_helpers :: proc(t: ^testing.T) {
-	// Retryable HTTP status codes (including Cloudflare 520/524/525)
+	// Retryable HTTP status codes (408, 429, and any 5xx including Cloudflare 520-525 & 529)
+	testing.expect(t, is_retryable_http_status(408))
 	testing.expect(t, is_retryable_http_status(429))
 	testing.expect(t, is_retryable_http_status(500))
 	testing.expect(t, is_retryable_http_status(502))
 	testing.expect(t, is_retryable_http_status(503))
 	testing.expect(t, is_retryable_http_status(504))
 	testing.expect(t, is_retryable_http_status(520))
+	testing.expect(t, is_retryable_http_status(521))
 	testing.expect(t, is_retryable_http_status(524))
 	testing.expect(t, is_retryable_http_status(525))
 	testing.expect(t, is_retryable_http_status(529))
@@ -255,13 +258,155 @@ test_retry_and_backoff_helpers :: proc(t: ^testing.T) {
 	testing.expect(t, is_non_retryable_limit_error(`Monthly usage limit reached`))
 	testing.expect(t, !is_non_retryable_limit_error(`{"error":{"message":"rate limit exceeded, try again"}}`))
 
-	// Pi-aligned exponential backoff (2s, 4s, 8s) & 60s Retry-After cap
-	testing.expect_value(t, retry_backoff_ms(0, 0), 2000)
-	testing.expect_value(t, retry_backoff_ms(1, 0), 4000)
-	testing.expect_value(t, retry_backoff_ms(2, 0), 8000)
+	// Exponential backoff (1s, 2s, 4s...) & 60s Retry-After cap
+	testing.expect_value(t, retry_backoff_ms(0, 0), 1000)
+	testing.expect_value(t, retry_backoff_ms(1, 0), 2000)
+	testing.expect_value(t, retry_backoff_ms(2, 0), 4000)
 	testing.expect_value(t, retry_backoff_ms(0, 2.5), 2500)
 	testing.expect_value(t, retry_backoff_ms(0, 0.05), 250)
 	testing.expect_value(t, retry_backoff_ms(0, 120), 60_000)
+
+	// Jittered backoff stays within 75-100% of exponential base and honors exact Retry-After
+	for _ in 0 ..< 20 {
+		j := retry_backoff_jittered_ms(2, 0) // base 4000ms -> [3000, 4000]
+		testing.expect(t, j >= 3000 && j <= 4000, fmt.tprintf("jitter out of range: %d", j))
+	}
+	testing.expect_value(t, retry_backoff_jittered_ms(0, 3.2), 3200)
+
+	// libcurl error retryability classification
+	testing.expect(t, is_retryable_curl_code(.E_RECV_ERROR))
+	testing.expect(t, is_retryable_curl_code(.E_HTTP2_STREAM))
+	testing.expect(t, is_retryable_curl_code(.E_COULDNT_CONNECT))
+	testing.expect(t, is_retryable_curl_code(.E_OPERATION_TIMEDOUT))
+	testing.expect(t, !is_retryable_curl_code(.E_PEER_FAILED_VERIFICATION))
+	testing.expect(t, !is_retryable_curl_code(.E_URL_MALFORMAT))
+	testing.expect(t, !is_retryable_curl_code(.E_ABORTED_BY_CALLBACK))
+}
+
+@(test)
+test_response_header_parsing :: proc(t: ^testing.T) {
+	// Longest-wins across retry-after-ms, Retry-After, and x-ratelimit-reset-*
+	resp: HTTP_Response
+	now_unix := f64(1776688400) // 2026-04-20 12:33:20 UTC
+	parse_response_header(&resp, "retry-after-ms: 1500\r\n", now_unix)
+	testing.expect(t, resp.has_retry_after)
+	testing.expect(t, resp.retry_after_secs > 1.49 && resp.retry_after_secs < 1.51)
+
+	parse_response_header(&resp, "Retry-After: 5\r\n", now_unix)
+	testing.expect(t, resp.retry_after_secs > 4.99 && resp.retry_after_secs < 5.01)
+
+	// RFC 9110 HTTP-date 96 seconds after now_unix (2026-04-20 12:34:56 GMT = 1776688496)
+	parse_response_header(&resp, "Retry-After: Mon, 20 Apr 2026 12:34:56 GMT\r\n", now_unix)
+	testing.expect(t, resp.retry_after_secs > 95.5 && resp.retry_after_secs < 96.5)
+
+	// x-should-retry & zero rate-limit detection
+	parse_response_header(&resp, "x-should-retry: false\r\n", now_unix)
+	testing.expect(t, resp.should_retry_set)
+	testing.expect(t, !resp.should_retry)
+
+	parse_response_header(&resp, "x-ratelimit-limit-requests: 0\r\n", now_unix)
+	testing.expect(t, resp.zero_rate_limit)
+
+	// x-ratelimit-reset-ms epoch & delta
+	resp2: HTTP_Response
+	parse_response_header(&resp2, "x-ratelimit-reset-ms: 4200\r\n", now_unix)
+	testing.expect(t, resp2.has_retry_after)
+	testing.expect(t, resp2.retry_after_secs > 4.19 && resp2.retry_after_secs < 4.21)
+}
+
+@(test)
+test_sse_in_band_errors_and_terminal_detection :: proc(t: ^testing.T) {
+	app: App
+	app.stream_think = strings.builder_make(context.temp_allocator)
+	app.stream_text = strings.builder_make(context.temp_allocator)
+
+	// 1. Anthropic Messages: ping does not count as progress; event: error sets retryable 529; message_stop sets saw_terminal
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Messages,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `event: ping`)
+		sse_handle_line(&s, `data: {"type":"ping"}`)
+		testing.expect(t, !s.got_first_progress, "ping must not advance semantic progress")
+		testing.expect(t, !s.saw_terminal)
+
+		sse_handle_line(&s, `event: error`)
+		sse_handle_line(&s, `data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+		testing.expect_value(t, s.abort_reason, Stream_Abort_Reason.In_Band_Error)
+		testing.expect_value(t, s.in_band_status, i64(529))
+		testing.expect(t, is_retryable_in_band_error(s.in_band_status, s.in_band_error))
+	}
+
+	// 2. Anthropic Messages: message_stop marks terminal completion
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Messages,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}`)
+		testing.expect(t, s.got_first_progress)
+		testing.expect(t, !s.saw_terminal)
+		sse_handle_line(&s, `data: {"type":"message_stop"}`)
+		testing.expect(t, s.saw_terminal)
+	}
+
+	// 3. Responses API: response.failed -> In_Band_Error; response.completed -> saw_terminal
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Responses,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"type":"response.failed","response":{"error":{"code":"server_error","message":"Upstream failure"}}}`)
+		testing.expect_value(t, s.abort_reason, Stream_Abort_Reason.In_Band_Error)
+		testing.expect_value(t, s.in_band_status, i64(500))
+		testing.expect(t, is_retryable_in_band_error(s.in_band_status, s.in_band_error))
+	}
+
+	// 4. Chat Completions: empty choices keepalive does not mark progress; plain-text 429 triggers In_Band_Error; [DONE] & finish_reason mark terminal
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Chat,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"choices":[]}`)
+		testing.expect(t, !s.got_first_progress, "empty choices chunk must not advance progress")
+		sse_handle_line(&s, `data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`)
+		testing.expect(t, s.got_first_progress)
+		testing.expect(t, s.saw_terminal)
+		sse_handle_line(&s, `data: [DONE]`)
+		testing.expect(t, s.saw_done_sentinel)
+	}
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Chat,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: 429 Too Many Requests`)
+		testing.expect_value(t, s.abort_reason, Stream_Abort_Reason.In_Band_Error)
+		testing.expect_value(t, s.in_band_status, i64(429))
+		testing.expect(t, is_retryable_in_band_error(s.in_band_status, s.in_band_error))
+	}
 }
 
 @(test)

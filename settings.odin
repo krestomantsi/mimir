@@ -16,6 +16,7 @@ Settings :: struct {
 	system_prompt:             string `json:"system_prompt"`,
 	max_turns:                 int    `json:"max_turns"`,
 	timeout_secs:              i64    `json:"timeout_secs"`,
+	stream_idle_timeout_secs:  i64    `json:"stream_idle_timeout_secs,omitempty"`,
 	tools_disabled:            bool   `json:"tools_disabled"`,
 	compaction_disabled:       bool   `json:"compaction_disabled,omitempty"`,
 	compaction_reserve_tokens: i64    `json:"compaction_reserve_tokens,omitempty"`,
@@ -100,6 +101,9 @@ settings_apply_file :: proc(app: ^App, path: string, is_override := false) -> bo
 	if settings.timeout_secs > 0 {
 		app.timeout_secs = c.long(settings.timeout_secs)
 	}
+	if strings.contains(raw_str, `"stream_idle_timeout_secs"`) && settings.stream_idle_timeout_secs >= 0 {
+		app.idle_timeout_secs = c.long(settings.stream_idle_timeout_secs)
+	}
 	if !is_override || strings.contains(raw_str, `"tools_disabled"`) {
 		app.tools = nil if settings.tools_disabled else default_tools()
 	}
@@ -148,6 +152,7 @@ settings_save :: proc(app: ^App) -> (path: string, err_msg: string) {
 		system_prompt             = app.system_prompt,
 		max_turns                 = app.max_turns,
 		timeout_secs              = i64(app.timeout_secs),
+		stream_idle_timeout_secs  = i64(app.idle_timeout_secs),
 		tools_disabled            = len(app.tools) == 0,
 		compaction_disabled       = !app.compaction.enabled,
 		compaction_reserve_tokens = app.compaction.reserve_tokens,

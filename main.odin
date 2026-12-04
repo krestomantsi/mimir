@@ -331,6 +331,7 @@ App :: struct {
 	cwd:                string,
 	max_turns:          int,
 	timeout_secs:       c.long,
+	idle_timeout_secs:  c.long,
 	compaction:         Compaction_Config,
 
 	// Cached catalogue & runtime resources
@@ -384,6 +385,7 @@ app_init :: proc(app: ^App) {
 	app.cwd = cwd if err == nil else "."
 	app.max_turns = DEFAULT_MAX_TURNS
 	app.timeout_secs = DEFAULT_TIMEOUT_SECS
+	app.idle_timeout_secs = DEFAULT_STREAM_IDLE_TIMEOUT_SECS
 	app.compaction = compaction_default_config()
 	app.tools = default_tools()
 	settings_load(app)
@@ -709,6 +711,7 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 	}
 
 	overflow_retried := false
+	stall_continuations := 0
 
 	for step := 0; app.max_turns <= 0 || step < app.max_turns; step += 1 {
 		defer free_all(context.temp_allocator)
@@ -720,8 +723,39 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 
 		task_input_poll(app)
 		initiator := "user" if step == 0 else "agent"
-		turn, err := copilot_stream_turn(app, initiator)
+		turn, err, interrupted := copilot_stream_turn(app, initiator)
 		task_input_poll(app)
+		if interrupted {
+			// Preserve the partial assistant text already streamed to the user and continue
+			// automatically on mid-stream disconnects (bounded to MAX_STALL_CONTINUATIONS).
+			append(&app.turns, turn)
+			if autosave {
+				_, _ = session_save(app)
+			}
+			if stall_continuations < MAX_STALL_CONTINUATIONS && !app_is_cancelled(app) {
+				stall_continuations += 1
+				ui_info(
+					app,
+					"connection dropped mid-response (%s); continuing (%d/%d)...",
+					err,
+					stall_continuations,
+					MAX_STALL_CONTINUATIONS,
+				)
+				append(
+					&app.turns,
+					Turn{
+						role = .User,
+						text = strings.clone(
+							"The provider connection dropped mid-response. Continue directly from where you stopped without repeating or summarizing what you already wrote.",
+							alloc,
+						),
+					},
+				)
+				continue
+			}
+			ui_error(app, err)
+			return false
+		}
 		if len(err) > 0 {
 			// Single compact-and-retry recovery attempt on provider context overflow error.
 			if !overflow_retried && app.compaction.enabled && is_context_overflow_error(err) {
@@ -739,6 +773,7 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 			return false
 		}
 		overflow_retried = false
+		stall_continuations = 0
 		append(&app.turns, turn)
 		if autosave {
 			_, _ = session_save(app)
@@ -1211,7 +1246,12 @@ print_settings :: proc(app: ^App) {
 	} else {
 		fmt.printf("max_turns:      %d\n", app.max_turns)
 	}
-	fmt.printf("timeout_secs:   %d\n", app.timeout_secs)
+	fmt.printf("timeout_secs:   %d (first-event)\n", app.timeout_secs)
+	if app.idle_timeout_secs <= 0 {
+		fmt.println("idle_timeout:   disabled (0)")
+	} else {
+		fmt.printf("idle_timeout:   %ds\n", app.idle_timeout_secs)
+	}
 	fmt.printf("tools_enabled:  %v\n", len(app.tools) > 0)
 	fmt.printf(
 		"auto_compact:   %v (reserve=%d, keep_recent=%d)\n",

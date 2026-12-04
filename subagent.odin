@@ -279,6 +279,7 @@ run_subagent_task :: proc(
 	child.cwd = wt_path if use_worktree else parent.cwd
 	child.max_turns = max_turns
 	child.timeout_secs = parent.timeout_secs
+	child.idle_timeout_secs = parent.idle_timeout_secs
 	child.models = parent.models
 	child.tools = subagent_worker_tools() if mode == .Worker else subagent_explore_tools()
 	child.curl = curl.easy_init()
@@ -299,6 +300,7 @@ run_subagent_task :: proc(
 	append(&child.turns, Turn{role = .User, text = strings.clone(prompt, child_alloc)})
 
 	tool_calls_run := 0
+	stall_continuations := 0
 	last_text := ""
 	final_out := ""
 	final_err := false
@@ -333,7 +335,35 @@ run_subagent_task :: proc(
 			ui_subagent_event(parent, label, fmt.tprintf("turn %d: wrapping up final answer", step + 1))
 		}
 
-		turn, err := copilot_stream_turn(&child, "agent", silent = true)
+		turn, err, interrupted := copilot_stream_turn(&child, "agent", silent = true)
+		if interrupted {
+			append(&child.turns, turn)
+			if len(strings.trim_space(turn.text)) > 0 {
+				last_text = turn.text
+			}
+			if stall_continuations < MAX_STALL_CONTINUATIONS && !parent.cancel && !child.cancel {
+				stall_continuations += 1
+				ui_subagent_event(parent, label, fmt.tprintf("stream dropped (%s); continuing (%d/%d)", err, stall_continuations, MAX_STALL_CONTINUATIONS))
+				delete(err, context.allocator)
+				append(
+					&child.turns,
+					Turn{
+						role = .User,
+						text = strings.clone(
+							"The provider connection dropped mid-response. Continue directly from where you stopped without repeating or summarizing what you already wrote.",
+							child_alloc,
+						),
+					},
+				)
+				continue
+			}
+			ui_subagent_event(parent, label, fmt.tprintf("failed: %s", err), is_error = true)
+			final_out = fmt.aprintf("subagent error: %s", err, allocator = allocator)
+			delete(err, context.allocator)
+			final_err = true
+			completed = true
+			break
+		}
 		if len(err) > 0 {
 			ui_subagent_event(parent, label, fmt.tprintf("failed: %s", err), is_error = true)
 			final_out = fmt.aprintf("subagent error: %s", err, allocator = allocator)
@@ -342,6 +372,7 @@ run_subagent_task :: proc(
 			completed = true
 			break
 		}
+		stall_continuations = 0
 		append(&child.turns, turn)
 		if len(strings.trim_space(turn.text)) > 0 {
 			last_text = turn.text

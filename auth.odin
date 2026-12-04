@@ -347,7 +347,7 @@ copilot_refresh_token :: proc(auth: Copilot_Auth, allocator := context.allocator
 	url := fmt.tprintf("https://api.%s/copilot_internal/v2/token", domain)
 	headers := copilot_headers(auth.github_token, {"Accept: application/json"})
 
-	resp, herr := http_request("GET", url, headers, timeout_secs = 30, allocator = context.temp_allocator)
+	resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 30, allocator = context.temp_allocator)
 	if len(herr) > 0 {
 		return {}, herr
 	}

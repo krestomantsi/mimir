@@ -1,11 +1,14 @@
 package mimir
 
 import "base:runtime"
+import "core:c"
 import "core:encoding/json"
 import "core:fmt"
+import "core:math/rand"
 import "core:strings"
 import "core:sync"
 import "core:time"
+import curl "vendor:curl"
 
 API_Mode :: enum {
 	Auto,
@@ -215,6 +218,65 @@ sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocato
 	return out, ""
 }
 
+// Lightweight bounded retry wrapper for non-streaming HTTP requests (e.g. /models, token refresh).
+http_request_with_retry :: proc(
+	method: string,
+	url: string,
+	headers: []string,
+	body: string = "",
+	timeout_secs: c.long = 30,
+	reuse_handle: ^curl.CURL = nil,
+	max_retries: int = 2,
+	allocator := context.allocator,
+) -> (resp: HTTP_Response, err_msg: string) {
+	for attempt := 0; attempt <= max_retries; attempt += 1 {
+		resp, err_msg = http_request(
+			method,
+			url,
+			headers,
+			body = body,
+			timeout_secs = timeout_secs,
+			reuse_handle = reuse_handle,
+			fresh_connect = attempt > 0,
+			allocator = allocator,
+		)
+		if attempt >= max_retries {
+			return resp, err_msg
+		}
+		if resp.should_retry_set && !resp.should_retry {
+			return resp, err_msg
+		}
+		if resp.status == 429 && resp.zero_rate_limit {
+			return resp, err_msg
+		}
+		if resp.has_retry_after && resp.retry_after_secs > f64(RETRY_MAX_DELAY_MS) / 1000.0 {
+			return resp, err_msg
+		}
+
+		should_retry := false
+		if len(err_msg) > 0 {
+			should_retry = is_retryable_curl_code(resp.curl_code)
+		} else if is_retryable_http_status(resp.status) && !is_non_retryable_limit_error(resp.body) {
+			should_retry = true
+		}
+		if !should_retry {
+			return resp, err_msg
+		}
+
+		if len(resp.body) > 0 {
+			delete(resp.body, allocator)
+			resp.body = ""
+		}
+		if len(err_msg) > 0 {
+			delete(err_msg, allocator)
+			err_msg = ""
+		}
+		wait_ms := retry_backoff_jittered_ms(attempt, resp.retry_after_secs, base_delay_ms = 500)
+		time.sleep(time.Duration(wait_ms) * time.Millisecond)
+	}
+	return resp, err_msg
+}
+
 copilot_fetch_models :: proc(
 	app: ^App,
 	allocator := context.allocator,
@@ -222,7 +284,7 @@ copilot_fetch_models :: proc(
 	if auth_provider(app.auth) == .Sierra {
 		url := fmt.tprintf("%s/v1/chat/completions/models", app.base_url)
 		headers := sierra_headers(app.auth.sierra_api_key, {"Accept: application/json"})
-		resp, herr := http_request("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
+		resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
 		if len(herr) > 0 {
 			return nil, "", herr
 		}
@@ -238,7 +300,7 @@ copilot_fetch_models :: proc(
 
 	url := fmt.tprintf("%s/models", app.base_url)
 	headers := copilot_headers(app.auth.copilot_token, {"Accept: application/json"})
-	resp, herr := http_request("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
+	resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
 	if len(herr) > 0 {
 		return nil, "", herr
 	}
@@ -655,18 +717,129 @@ Pending_Call_Buf :: struct {
 	args: strings.Builder,
 }
 
+Stream_Abort_Reason :: enum {
+	None,
+	User_Cancelled,
+	First_Event_Timeout,
+	Idle_Stall,
+	In_Band_Error,
+}
+
 Stream_Ctx :: struct {
-	app:           ^App,
-	api:           API_Mode,
-	silent:        bool,
-	line_buf:      [dynamic]byte,
-	raw_body:      [dynamic]byte,
-	calls:         [dynamic]Pending_Call_Buf,
-	sig_buf:       strings.Builder,
-	cur_block_idx: int,
-	got_sse:       bool,
-	usage:         Turn_Usage,
-	usage_seen:    bool,
+	app:                    ^App,
+	api:                    API_Mode,
+	silent:                 bool,
+	line_buf:               [dynamic]byte,
+	raw_body:               [dynamic]byte,
+	calls:                  [dynamic]Pending_Call_Buf,
+	sig_buf:                strings.Builder,
+	cur_block_idx:          int,
+	got_sse:                bool,
+	current_event:          string,
+	saw_terminal:           bool,
+	saw_done_sentinel:      bool,
+	got_first_progress:     bool,
+	start_tick:             time.Tick,
+	last_progress_tick:     time.Tick,
+	first_event_timeout_ms: i64,
+	idle_timeout_ms:        i64,
+	abort_reason:           Stream_Abort_Reason,
+	in_band_error:          string,
+	in_band_status:         i64,
+	usage:                  Turn_Usage,
+	usage_seen:             bool,
+}
+
+@(private = "file")
+stream_mark_progress :: proc(s: ^Stream_Ctx) {
+	s.got_first_progress = true
+	s.last_progress_tick = time.tick_now()
+}
+
+@(private = "file")
+infer_in_band_error_status :: proc(err_type, err_code, err_msg: string) -> i64 {
+	if strings.equal_fold(err_type, "overloaded_error") || strings.equal_fold(err_code, "overloaded_error") {
+		return 529
+	}
+	if strings.equal_fold(err_type, "rate_limit_error") || strings.equal_fold(err_code, "rate_limit_exceeded") {
+		return 429
+	}
+	if strings.equal_fold(err_type, "timeout_error") || strings.equal_fold(err_code, "timeout") {
+		return 408
+	}
+	if strings.equal_fold(err_type, "api_error") ||
+	   strings.equal_fold(err_type, "server_error") ||
+	   strings.equal_fold(err_code, "server_error") ||
+	   strings.equal_fold(err_code, "internal_error") {
+		return 500
+	}
+	if strings.equal_fold(err_type, "invalid_request_error") ||
+	   strings.equal_fold(err_type, "authentication_error") ||
+	   strings.equal_fold(err_type, "permission_error") ||
+	   strings.equal_fold(err_type, "not_found_error") {
+		return 400
+	}
+	if len(err_msg) > 0 {
+		lower := strings.to_lower(err_msg, context.temp_allocator)
+		switch {
+		case strings.contains(lower, "overloaded") || strings.contains(lower, "529"):
+			return 529
+		case strings.contains(lower, "rate limit") || strings.contains(lower, "too many requests") || strings.contains(lower, "429"):
+			return 429
+		case strings.contains(lower, "502") || strings.contains(lower, "bad gateway"):
+			return 502
+		case strings.contains(lower, "503") || strings.contains(lower, "service unavailable"):
+			return 503
+		case strings.contains(lower, "504") || strings.contains(lower, "gateway timeout"):
+			return 504
+		case strings.contains(lower, "server error") || strings.contains(lower, "internal error") || strings.contains(lower, "500"):
+			return 500
+		}
+	}
+	return 0
+}
+
+@(private = "file")
+set_in_band_error :: proc(s: ^Stream_Ctx, err_type, err_code, err_msg: string) {
+	status := infer_in_band_error_status(err_type, err_code, err_msg)
+	detail := err_msg
+	if len(detail) == 0 {
+		detail = err_code if len(err_code) > 0 else err_type
+	}
+	if len(detail) == 0 {
+		detail = "provider stream error"
+	}
+	if len(err_type) > 0 && !strings.contains(detail, err_type) {
+		s.in_band_error = fmt.tprintf("%s: %s", err_type, detail)
+	} else {
+		s.in_band_error = strings.clone(detail, context.temp_allocator)
+	}
+	s.in_band_status = status
+	s.abort_reason = .In_Band_Error
+}
+
+// Detect plain-text proxy throttle/gateway error frames emitted inside an HTTP 200 SSE stream.
+@(private = "file")
+detect_plain_text_stream_error :: proc(data: string) -> (status: i64, ok: bool) {
+	lower := strings.to_lower(strings.trim_space(data), context.temp_allocator)
+	if len(lower) == 0 {
+		return 0, false
+	}
+	switch {
+	case strings.contains(lower, "429") || strings.contains(lower, "too many requests") || strings.contains(lower, "rate limit"):
+		return 429, true
+	case strings.contains(lower, "502") || strings.contains(lower, "bad gateway"):
+		return 502, true
+	case strings.contains(lower, "503") || strings.contains(lower, "service unavailable"):
+		return 503, true
+	case strings.contains(lower, "504") || strings.contains(lower, "gateway timeout"):
+		return 504, true
+	case strings.contains(lower, "529") || strings.contains(lower, "overloaded"):
+		return 529, true
+	case strings.contains(lower, "500") && strings.contains(lower, "error"):
+		return 500, true
+	}
+	return 0, false
 }
 
 @(private = "file")
@@ -681,8 +854,14 @@ ensure_call_slot :: proc(s: ^Stream_Ctx, idx: int) -> ^Pending_Call_Buf {
 parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 	app := s.app
 	chunk: struct {
+		error: struct {
+			message: string `json:"message"`,
+			type:    string `json:"type"`,
+			code:    string `json:"code"`,
+		} `json:"error"`,
 		choices: []struct {
-			delta: struct {
+			finish_reason: string `json:"finish_reason"`,
+			delta:         struct {
 				content:           string `json:"content"`,
 				reasoning_content: string `json:"reasoning_content"`,
 				reasoning_text:    string `json:"reasoning_text"`,
@@ -721,6 +900,15 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 		} `json:"usage"`,
 	}
 	if json.unmarshal_string(data, &chunk, allocator = context.temp_allocator) != nil {
+		if status, ok := detect_plain_text_stream_error(data); ok {
+			s.in_band_error = strings.clone(strings.trim_space(data), context.temp_allocator)
+			s.in_band_status = status
+			s.abort_reason = .In_Band_Error
+		}
+		return
+	}
+	if len(chunk.error.message) > 0 || len(chunk.error.type) > 0 || len(chunk.error.code) > 0 {
+		set_in_band_error(s, chunk.error.type, chunk.error.code, chunk.error.message)
 		return
 	}
 	u := chunk.usage
@@ -732,8 +920,13 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 			total_tokens  = u.total_tokens,
 		}
 		s.usage_seen = true
+		stream_mark_progress(s)
 	}
 	for ch in chunk.choices {
+		if len(ch.finish_reason) > 0 {
+			s.saw_terminal = true
+			stream_mark_progress(s)
+		}
 		// Streaming responses populate `delta`; non-streaming responses populate `message`.
 		msg := ch.delta
 		if len(msg.content) == 0 && len(msg.reasoning_content) == 0 && len(msg.reasoning_text) == 0 && len(msg.reasoning_opaque) == 0 && len(msg.tool_calls) == 0 {
@@ -741,13 +934,16 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 		}
 		think := msg.reasoning_content if len(msg.reasoning_content) > 0 else msg.reasoning_text
 		if len(think) > 0 {
+			stream_mark_progress(s)
 			strings.write_string(&app.stream_think, think)
 			if !s.silent { ui_stream_thinking(app, think) }
 		}
 		if len(msg.reasoning_opaque) > 0 {
+			stream_mark_progress(s)
 			strings.write_string(&s.sig_buf, msg.reasoning_opaque)
 		}
 		if len(msg.content) > 0 {
+			stream_mark_progress(s)
 			strings.write_string(&app.stream_text, msg.content)
 			if !s.silent { ui_stream_text(app, msg.content) }
 		}
@@ -758,8 +954,12 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 			}
 			slot := ensure_call_slot(s, idx)
 			if len(tc.id) > 0            { slot.id = strings.clone(tc.id, context.temp_allocator) }
-			if len(tc.function.name) > 0 { slot.name = strings.clone(tc.function.name, context.temp_allocator) }
+			if len(tc.function.name) > 0 {
+				slot.name = strings.clone(tc.function.name, context.temp_allocator)
+				stream_mark_progress(s)
+			}
 			if len(tc.function.arguments) > 0 {
+				stream_mark_progress(s)
 				strings.write_string(&slot.args, tc.function.arguments)
 			}
 		}
@@ -768,12 +968,26 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 
 sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 	trimmed := strings.trim_right(line, "\r")
+	if len(trimmed) == 0 {
+		s.current_event = ""
+		return
+	}
+	if strings.has_prefix(trimmed, "event:") {
+		s.got_sse = true
+		s.current_event = strings.clone(strings.trim_space(trimmed[len("event:"):]), context.temp_allocator)
+		return
+	}
 	if !strings.has_prefix(trimmed, "data:") {
 		return
 	}
 	s.got_sse = true
 	data := strings.trim_space(trimmed[len("data:"):])
-	if len(data) == 0 || data == "[DONE]" {
+	if len(data) == 0 {
+		return
+	}
+	if data == "[DONE]" {
+		s.saw_done_sentinel = true
+		stream_mark_progress(s)
 		return
 	}
 
@@ -781,15 +995,27 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 	switch s.api {
 	case .Responses:
 		ev: struct {
-			type:  string `json:"type"`,
-			delta: string `json:"delta"`,
-			item:  struct {
+			type:    string `json:"type"`,
+			delta:   string `json:"delta"`,
+			message: string `json:"message"`,
+			code:    string `json:"code"`,
+			error:   struct {
+				type:    string `json:"type"`,
+				code:    string `json:"code"`,
+				message: string `json:"message"`,
+			} `json:"error"`,
+			item:    struct {
 				type:      string `json:"type"`,
 				call_id:   string `json:"call_id"`,
 				name:      string `json:"name"`,
 				arguments: string `json:"arguments"`,
 			} `json:"item"`,
 			response: struct {
+				error: struct {
+					type:    string `json:"type"`,
+					code:    string `json:"code"`,
+					message: string `json:"message"`,
+				} `json:"error"`,
 				usage: struct {
 					input_tokens:         i64 `json:"input_tokens"`,
 					output_tokens:        i64 `json:"output_tokens"`,
@@ -801,27 +1027,41 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			} `json:"response"`,
 		}
 		if json.unmarshal_string(data, &ev, allocator = context.temp_allocator) != nil {
+			if status, ok := detect_plain_text_stream_error(data); ok {
+				s.in_band_error = strings.clone(data, context.temp_allocator)
+				s.in_band_status = status
+				s.abort_reason = .In_Band_Error
+			}
 			return
 		}
 		switch ev.type {
 		case "response.reasoning_summary_text.delta":
 			if len(ev.delta) > 0 {
+				stream_mark_progress(s)
 				strings.write_string(&app.stream_think, ev.delta)
 				if !s.silent { ui_stream_thinking(app, ev.delta) }
 			}
 		case "response.output_text.delta":
 			if len(ev.delta) > 0 {
+				stream_mark_progress(s)
 				strings.write_string(&app.stream_text, ev.delta)
 				if !s.silent { ui_stream_text(app, ev.delta) }
 			}
+		case "response.function_call_arguments.delta":
+			if len(ev.delta) > 0 {
+				stream_mark_progress(s)
+			}
 		case "response.output_item.done":
 			if ev.item.type == "function_call" && len(ev.item.name) > 0 {
+				stream_mark_progress(s)
 				slot := ensure_call_slot(s, len(s.calls))
 				slot.id = strings.clone(ev.item.call_id, context.temp_allocator)
 				slot.name = strings.clone(ev.item.name, context.temp_allocator)
 				strings.write_string(&slot.args, ev.item.arguments)
 			}
-		case "response.completed":
+		case "response.completed", "response.incomplete":
+			s.saw_terminal = true
+			stream_mark_progress(s)
 			u := ev.response.usage
 			if u.input_tokens > 0 || u.output_tokens > 0 || u.total_tokens > 0 {
 				s.usage = Turn_Usage{
@@ -832,13 +1072,29 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 				}
 				s.usage_seen = true
 			}
+		case "response.failed":
+			set_in_band_error(s, ev.response.error.type, ev.response.error.code, ev.response.error.message)
+		case "error":
+			msg := ev.error.message if len(ev.error.message) > 0 else ev.message
+			code := ev.error.code if len(ev.error.code) > 0 else ev.code
+			set_in_band_error(s, ev.error.type, code, msg)
+		case:
+			if s.current_event == "error" || s.current_event == "response.failed" {
+				msg := ev.error.message if len(ev.error.message) > 0 else ev.message
+				set_in_band_error(s, ev.error.type, ev.error.code, msg)
+			}
 		}
 
 	case .Messages:
 		ev: struct {
-			type:          string `json:"type"`,
-			index:         int    `json:"index"`,
-			message:       struct {
+			type:  string `json:"type"`,
+			index: int    `json:"index"`,
+			error: struct {
+				type:    string `json:"type"`,
+				code:    string `json:"code"`,
+				message: string `json:"message"`,
+			} `json:"error"`,
+			message: struct {
 				usage: struct {
 					input_tokens:                i64 `json:"input_tokens"`,
 					output_tokens:               i64 `json:"output_tokens"`,
@@ -851,14 +1107,15 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 				id:   string `json:"id"`,
 				name: string `json:"name"`,
 			} `json:"content_block"`,
-			delta:         struct {
+			delta: struct {
 				type:         string `json:"type"`,
 				text:         string `json:"text"`,
 				thinking:     string `json:"thinking"`,
 				signature:    string `json:"signature"`,
 				partial_json: string `json:"partial_json"`,
+				stop_reason:  string `json:"stop_reason"`,
 			} `json:"delta"`,
-			usage:         struct {
+			usage: struct {
 				input_tokens:                i64 `json:"input_tokens"`,
 				output_tokens:               i64 `json:"output_tokens"`,
 				cache_read_input_tokens:     i64 `json:"cache_read_input_tokens"`,
@@ -866,6 +1123,15 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			} `json:"usage"`,
 		}
 		if json.unmarshal_string(data, &ev, allocator = context.temp_allocator) != nil {
+			if status, ok := detect_plain_text_stream_error(data); ok {
+				s.in_band_error = strings.clone(data, context.temp_allocator)
+				s.in_band_status = status
+				s.abort_reason = .In_Band_Error
+			}
+			return
+		}
+		if ev.type == "error" || s.current_event == "error" {
+			set_in_band_error(s, ev.error.type, ev.error.code, ev.error.message)
 			return
 		}
 		switch ev.type {
@@ -884,6 +1150,7 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			}
 		case "content_block_start":
 			if ev.content_block.type == "tool_use" {
+				stream_mark_progress(s)
 				s.cur_block_idx = len(s.calls)
 				slot := ensure_call_slot(s, s.cur_block_idx)
 				slot.id = strings.clone(ev.content_block.id, context.temp_allocator)
@@ -893,32 +1160,51 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			switch ev.delta.type {
 			case "thinking_delta":
 				if len(ev.delta.thinking) > 0 {
+					stream_mark_progress(s)
 					strings.write_string(&app.stream_think, ev.delta.thinking)
 					if !s.silent { ui_stream_thinking(app, ev.delta.thinking) }
 				}
 			case "signature_delta":
-				strings.write_string(&s.sig_buf, ev.delta.signature)
+				if len(ev.delta.signature) > 0 {
+					stream_mark_progress(s)
+					strings.write_string(&s.sig_buf, ev.delta.signature)
+				}
 			case "text_delta":
 				if len(ev.delta.text) > 0 {
+					stream_mark_progress(s)
 					strings.write_string(&app.stream_text, ev.delta.text)
 					if !s.silent { ui_stream_text(app, ev.delta.text) }
 				}
 			case "input_json_delta":
+				if len(ev.delta.partial_json) > 0 {
+					stream_mark_progress(s)
+				}
 				if s.cur_block_idx >= 0 && s.cur_block_idx < len(s.calls) {
 					strings.write_string(&s.calls[s.cur_block_idx].args, ev.delta.partial_json)
 				}
 			}
 		case "message_delta":
+			if len(ev.delta.stop_reason) > 0 {
+				s.saw_terminal = true
+				stream_mark_progress(s)
+			}
 			if ev.usage.input_tokens > 0 {
 				s.usage.input_tokens = ev.usage.input_tokens + ev.usage.cache_read_input_tokens + ev.usage.cache_creation_input_tokens
 				s.usage.cached_tokens = ev.usage.cache_read_input_tokens
 				s.usage.cache_write_tokens = ev.usage.cache_creation_input_tokens
 				s.usage_seen = true
+				stream_mark_progress(s)
 			}
 			if ev.usage.output_tokens > 0 {
 				s.usage.output_tokens = ev.usage.output_tokens
 				s.usage_seen = true
+				stream_mark_progress(s)
 			}
+		case "message_stop":
+			s.saw_terminal = true
+			stream_mark_progress(s)
+		case "ping":
+			// Keepalive ping intentionally does NOT reset idle watchdog deadline.
 		}
 
 	case .Chat, .Auto:
@@ -926,7 +1212,6 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 	}
 }
 
-@(private = "file")
 app_is_cancelled :: proc(app: ^App) -> bool {
 	if app.cancel {
 		return true
@@ -941,6 +1226,10 @@ app_is_cancelled :: proc(app: ^App) -> bool {
 sse_on_chunk :: proc(chunk: []byte, userdata: rawptr) -> bool {
 	s := (^Stream_Ctx)(userdata)
 	if app_is_cancelled(s.app) {
+		s.abort_reason = .User_Cancelled
+		return false
+	}
+	if s.abort_reason != .None {
 		return false
 	}
 	if !s.got_sse {
@@ -950,11 +1239,18 @@ sse_on_chunk :: proc(chunk: []byte, userdata: rawptr) -> bool {
 		if b == '\n' {
 			sse_handle_line(s, string(s.line_buf[:]))
 			clear(&s.line_buf)
+			if s.abort_reason != .None {
+				return false
+			}
 		} else {
 			append(&s.line_buf, b)
 		}
 	}
-	return !app_is_cancelled(s.app)
+	if app_is_cancelled(s.app) {
+		s.abort_reason = .User_Cancelled
+		return false
+	}
+	return s.abort_reason == .None
 }
 
 @(private = "file")
@@ -966,7 +1262,34 @@ sse_on_progress :: proc(userdata: rawptr) -> bool {
 			ui_tick_cursor(s.app)
 		}
 	}
-	return !app_is_cancelled(s.app)
+	if app_is_cancelled(s.app) {
+		s.abort_reason = .User_Cancelled
+		return false
+	}
+	if s.abort_reason != .None {
+		return false
+	}
+	// Monotonic tick watchdog (zero timers/allocations):
+	// Before first meaningful content/tool delta -> first_event_timeout_ms;
+	// After streaming begins -> idle_timeout_ms between semantic progress events.
+	if !s.got_first_progress {
+		if s.first_event_timeout_ms > 0 {
+			elapsed_ms := i64(time.duration_milliseconds(time.tick_since(s.start_tick)))
+			if elapsed_ms >= s.first_event_timeout_ms {
+				s.abort_reason = .First_Event_Timeout
+				return false
+			}
+		}
+	} else {
+		if s.idle_timeout_ms > 0 {
+			idle_ms := i64(time.duration_milliseconds(time.tick_since(s.last_progress_tick)))
+			if idle_ms >= s.idle_timeout_ms {
+				s.abort_reason = .Idle_Stall
+				return false
+			}
+		}
+	}
+	return true
 }
 
 @(private = "file")
@@ -1029,22 +1352,17 @@ ensure_fresh_auth :: proc(app: ^App, force := false) -> bool {
 	return false
 }
 
-// Pi-aligned retry defaults (settings-defaults.js / utils/retry.js).
-MAX_HTTP_RETRIES :: 3
-RETRY_BASE_DELAY_MS :: 2000
+// Retry & stream watchdog defaults (inspired by oh-my-pi, simplified for single-owner retries).
+MAX_HTTP_RETRIES :: 5
+RETRY_BASE_DELAY_MS :: 1000
 RETRY_MAX_DELAY_MS :: 60_000
+DEFAULT_STREAM_IDLE_TIMEOUT_SECS :: c.long(90)
+MAX_EMPTY_COMPLETION_RETRIES :: 2
+MAX_THINKING_DROP_RETRIES :: 1
+MAX_STALL_CONTINUATIONS :: 2
 
 is_retryable_http_status :: proc(status: i64) -> bool {
-	return status == 408 ||
-		status == 429 ||
-		status == 500 ||
-		status == 502 ||
-		status == 503 ||
-		status == 504 ||
-		status == 520 ||
-		status == 524 ||
-		status == 525 ||
-		status == 529
+	return status == 408 || status == 429 || status >= 500
 }
 
 // Account/subscription quota or billing exhaustion errors should not be retried.
@@ -1057,6 +1375,7 @@ is_non_retryable_limit_error :: proc(body: string) -> bool {
 		"insufficient_quota",
 		"quota exceeded",
 		"out of budget",
+		"billing_not_active",
 		"monthly usage limit reached",
 		"gousagelimiterror",
 		"freeusagelimiterror",
@@ -1071,17 +1390,64 @@ is_non_retryable_limit_error :: proc(body: string) -> bool {
 	return false
 }
 
-retry_backoff_ms :: proc(attempt: int, retry_after_secs: f64) -> int {
+is_retryable_in_band_error :: proc(status: i64, msg: string) -> bool {
+	if is_non_retryable_limit_error(msg) {
+		return false
+	}
+	if status > 0 {
+		return is_retryable_http_status(status)
+	}
+	if len(msg) == 0 {
+		return false
+	}
+	lower := strings.to_lower(msg, context.temp_allocator)
+	transient := [?]string{
+		"overloaded",
+		"rate limit",
+		"too many requests",
+		"server error",
+		"internal error",
+		"api_error",
+		"temporarily unavailable",
+		"service unavailable",
+		"timeout",
+		"timed out",
+		"bad gateway",
+		"upstream",
+	}
+	for p in transient {
+		if strings.contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+retry_backoff_ms :: proc(attempt: int, retry_after_secs: f64, base_delay_ms := RETRY_BASE_DELAY_MS) -> int {
 	if retry_after_secs > 0 {
 		ms := int(retry_after_secs * 1000.0)
 		return clamp(ms, 250, RETRY_MAX_DELAY_MS)
 	}
-	// Exponential backoff: 2s, 4s, 8s... capped at RETRY_MAX_DELAY_MS (60s).
-	ms := RETRY_BASE_DELAY_MS
+	// Exponential backoff: 1s, 2s, 4s, 8s, 16s... capped at RETRY_MAX_DELAY_MS (60s).
+	ms := base_delay_ms
 	for _ in 0 ..< attempt {
+		if ms >= RETRY_MAX_DELAY_MS {
+			return RETRY_MAX_DELAY_MS
+		}
 		ms *= 2
 	}
 	return min(ms, RETRY_MAX_DELAY_MS)
+}
+
+// Applies 75-100% jitter to exponential backoff to prevent thundering-herd retries across
+// parallel sub-agents while honoring exact server Retry-After hints.
+retry_backoff_jittered_ms :: proc(attempt: int, retry_after_secs: f64, base_delay_ms := RETRY_BASE_DELAY_MS) -> int {
+	base := retry_backoff_ms(attempt, retry_after_secs, base_delay_ms)
+	if retry_after_secs > 0 {
+		return base
+	}
+	factor := 0.75 + rand.float64() * 0.25
+	return max(int(f64(base) * factor), 250)
 }
 
 @(private = "file")
@@ -1110,8 +1476,10 @@ execute_streaming_request :: proc(
 	payload: string,
 	initiator: string,
 	silent: bool,
-) -> (s: Stream_Ctx, resp: HTTP_Response, herr: string) {
+) -> (s: Stream_Ctx, resp: HTTP_Response, herr: string, interrupted: bool) {
 	auth_refreshed := false
+	empty_retries := 0
+	thinking_drop_retries := 0
 
 	for attempt := 0; attempt <= MAX_HTTP_RETRIES; attempt += 1 {
 		url := fmt.tprintf("%s%s", provider_base_url(app), path)
@@ -1120,17 +1488,25 @@ execute_streaming_request :: proc(
 		strings.builder_reset(&app.stream_think)
 		strings.builder_reset(&app.stream_text)
 
+		now_tick := time.tick_now()
 		s = Stream_Ctx {
-			app           = app,
-			api           = api,
-			silent        = silent,
-			line_buf      = make([dynamic]byte, 0, 1024, context.temp_allocator),
-			raw_body      = make([dynamic]byte, 0, 1024, context.temp_allocator),
-			calls         = make([dynamic]Pending_Call_Buf, 0, 4, context.temp_allocator),
-			sig_buf       = strings.builder_make(context.temp_allocator),
-			cur_block_idx = -1,
+			app                    = app,
+			api                    = api,
+			silent                 = silent,
+			line_buf               = make([dynamic]byte, 0, 1024, context.temp_allocator),
+			raw_body               = make([dynamic]byte, 0, 1024, context.temp_allocator),
+			calls                  = make([dynamic]Pending_Call_Buf, 0, 4, context.temp_allocator),
+			sig_buf                = strings.builder_make(context.temp_allocator),
+			cur_block_idx          = -1,
+			start_tick             = now_tick,
+			last_progress_tick     = now_tick,
+			first_event_timeout_ms = i64(app.timeout_secs) * 1000 if app.timeout_secs > 0 else 0,
+			idle_timeout_ms        = i64(app.idle_timeout_secs) * 1000 if app.idle_timeout_secs > 0 else 0,
 		}
 
+		// Disable libcurl's total wall-clock timeout (timeout_secs = 0) so long actively-streaming
+		// responses are never killed mid-generation; first-event & idle watchdogs own deadlines.
+		// Reuse the warm pooled handle on attempt 0, and force a fresh socket on retries.
 		resp, herr = http_request(
 			"POST",
 			url,
@@ -1139,25 +1515,90 @@ execute_streaming_request :: proc(
 			sse_on_chunk,
 			sse_on_progress,
 			&s,
-			timeout_secs = app.timeout_secs,
+			timeout_secs = 0,
 			reuse_handle = app.curl,
+			fresh_connect = attempt > 0,
 			allocator = context.temp_allocator,
 		)
-		if len(s.line_buf) > 0 {
+		if s.abort_reason == .None && len(s.line_buf) > 0 {
 			sse_handle_line(&s, string(s.line_buf[:]))
 		}
-		if len(herr) == 0 && resp.status >= 200 && resp.status < 300 && !s.got_sse && len(s.raw_body) > 0 && (api == .Chat || api == .Auto) {
+		if s.abort_reason == .None && len(herr) == 0 && resp.status >= 200 && resp.status < 300 && !s.got_sse && len(s.raw_body) > 0 && (api == .Chat || api == .Auto) {
 			parse_chat_completion_json(&s, string(s.raw_body[:]))
 		}
 
-		if app_is_cancelled(app) {
-			return s, resp, herr
+		if s.abort_reason == .User_Cancelled || app_is_cancelled(app) {
+			return s, resp, "cancelled", false
 		}
 
-		// Never retry if partial assistant content was already emitted to the user.
-		partial_output := strings.builder_len(app.stream_text) > 0 || strings.builder_len(app.stream_think) > 0 || len(s.calls) > 0
-		if partial_output {
-			return s, resp, herr
+		// Normalize watchdog aborts, in-band SSE error frames, and premature EOFs into a single decision flow.
+		is_transient_stream_err := false
+		switch s.abort_reason {
+		case .First_Event_Timeout:
+			herr = fmt.tprintf("timed out waiting for first event (%ds)", app.timeout_secs)
+			is_transient_stream_err = true
+		case .Idle_Stall:
+			herr = fmt.tprintf("stream stalled (no progress for %ds)", app.idle_timeout_secs)
+			is_transient_stream_err = true
+		case .In_Band_Error:
+			herr = fmt.tprintf("stream error: %s", s.in_band_error)
+			is_transient_stream_err = is_retryable_in_band_error(s.in_band_status, s.in_band_error)
+		case .None:
+			if len(herr) > 0 {
+				is_transient_stream_err = is_retryable_curl_code(resp.curl_code)
+			} else if resp.status >= 200 && resp.status < 300 && s.got_sse && !s.saw_terminal && !s.saw_done_sentinel {
+				herr = "stream closed prematurely before terminal event"
+				is_transient_stream_err = true
+			}
+		case .User_Cancelled:
+			return s, resp, "cancelled", false
+		}
+
+		has_visible_text := len(strings.trim_space(strings.to_string(app.stream_text))) > 0
+		has_thinking := len(strings.trim_space(strings.to_string(app.stream_think))) > 0
+		has_tool_calls := len(s.calls) > 0
+
+		// Clean HTTP 2xx completion without stream errors.
+		if len(herr) == 0 && resp.status >= 200 && resp.status < 300 {
+			// Retry benign empty 200 completions (no visible text and no tool calls) up to MAX_EMPTY_COMPLETION_RETRIES.
+			if !has_visible_text && !has_tool_calls && empty_retries < MAX_EMPTY_COMPLETION_RETRIES && attempt < MAX_HTTP_RETRIES {
+				empty_retries += 1
+				wait_ms := retry_backoff_jittered_ms(empty_retries - 1, 0, base_delay_ms = 500)
+				if !silent {
+					ui_stream_end(app)
+					ui_info(
+						app,
+						"empty response from provider; retrying in %.1fs (%d/%d)...",
+						f64(wait_ms) / 1000.0,
+						empty_retries,
+						MAX_EMPTY_COMPLETION_RETRIES,
+					)
+				}
+				if !sleep_cancelable(app, wait_ms) {
+					return s, resp, "cancelled", false
+				}
+				if !silent {
+					ui_stream_begin(app)
+				}
+				continue
+			}
+			return s, resp, "", false
+		}
+
+		// Never silently replay once visible assistant text has been streamed to the user.
+		// Signal `interrupted = true` on transient mid-stream drops so the agent loop can
+		// preserve the partial turn and auto-continue cleanly.
+		if has_visible_text {
+			return s, resp, herr, is_transient_stream_err
+		}
+
+		// Thinking-only drops are replay-safe (no visible text or executed tools), bounded to 1 retry
+		// so reasoning loops cannot burn the full retry budget.
+		if has_thinking {
+			if !is_transient_stream_err || thinking_drop_retries >= MAX_THINKING_DROP_RETRIES || attempt >= MAX_HTTP_RETRIES {
+				return s, resp, herr, false
+			}
+			thinking_drop_retries += 1
 		}
 
 		// On HTTP 401 for Copilot, force-refresh token once and retry immediately.
@@ -1169,10 +1610,29 @@ execute_streaming_request :: proc(
 			}
 		}
 
+		// Explicit server opt-outs and zero-quota plans fail fast.
+		if resp.should_retry_set && !resp.should_retry {
+			return s, resp, herr, false
+		}
+		if resp.status == 429 && resp.zero_rate_limit {
+			return s, resp, herr, false
+		}
+		if resp.has_retry_after && resp.retry_after_secs > f64(RETRY_MAX_DELAY_MS) / 1000.0 {
+			if len(herr) == 0 {
+				herr = fmt.tprintf(
+					"HTTP %d: server requested Retry-After %.0fs (exceeds %ds retry cap)",
+					resp.status,
+					resp.retry_after_secs,
+					RETRY_MAX_DELAY_MS / 1000,
+				)
+			}
+			return s, resp, herr, false
+		}
+
 		should_retry := false
 		reason := ""
 		if len(herr) > 0 {
-			should_retry = true
+			should_retry = is_transient_stream_err
 			reason = herr
 		} else if is_retryable_http_status(resp.status) && !is_non_retryable_limit_error(string(s.raw_body[:])) {
 			should_retry = true
@@ -1180,10 +1640,10 @@ execute_streaming_request :: proc(
 		}
 
 		if !should_retry || attempt >= MAX_HTTP_RETRIES {
-			return s, resp, herr
+			return s, resp, herr, false
 		}
 
-		wait_ms := retry_backoff_ms(attempt, resp.retry_after_secs)
+		wait_ms := retry_backoff_jittered_ms(attempt, resp.retry_after_secs)
 		if !silent {
 			ui_stream_end(app)
 			ui_info(
@@ -1196,18 +1656,20 @@ execute_streaming_request :: proc(
 			)
 		}
 		if !sleep_cancelable(app, wait_ms) {
-			return s, resp, "cancelled"
+			return s, resp, "cancelled", false
 		}
 		if !silent {
 			ui_stream_begin(app)
 		}
 	}
-	return s, resp, herr
+	return s, resp, herr, false
 }
 
 // Streams one assistant turn into app.stream_think / app.stream_text and returns the completed Turn.
+// When `interrupted == true`, visible text was emitted before a transient mid-stream drop; `turn`
+// holds the preserved partial text (with tool_calls stripped so truncated tool args never run).
 // When silent=true (used by sub-agents), suppresses terminal streaming output while preserving tool calls and usage.
-copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (turn: Turn, err_msg: string) {
+copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (turn: Turn, err_msg: string, interrupted: bool) {
 	// Auto-refresh Copilot token if approaching expiry during a long session.
 	_ = ensure_fresh_auth(app)
 
@@ -1222,25 +1684,39 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 		ui_stream_begin(app)
 	}
 
-	s, resp, herr := execute_streaming_request(app, api, path, payload, initiator, silent = silent)
+	s, resp, herr, was_interrupted := execute_streaming_request(app, api, path, payload, initiator, silent = silent)
 
 	app.is_streaming = false
 	if !silent {
 		ui_stream_end(app)
 	}
 
+	if was_interrupted {
+		if s.usage_seen {
+			app_record_turn_usage(app, s.usage)
+		}
+		alloc := app_session_allocator(app)
+		turn = Turn {
+			role         = .Assistant,
+			text         = strings.clone(strings.to_string(app.stream_text), alloc),
+			thinking     = strings.clone(strings.to_string(app.stream_think), alloc),
+			thinking_sig = strings.clone(strings.to_string(s.sig_buf), alloc),
+		}
+		return turn, strings.clone(herr, context.allocator), true
+	}
+
 	if len(herr) > 0 {
 		if app_is_cancelled(app) {
-			return {}, "cancelled"
+			return {}, "cancelled", false
 		}
-		return {}, strings.clone(herr, context.allocator)
+		return {}, strings.clone(herr, context.allocator), false
 	}
 	if resp.status < 200 || resp.status >= 300 {
 		raw_err := string(s.raw_body[:])
 		if len(raw_err) > 4096 {
 			raw_err = raw_err[:4096]
 		}
-		return {}, fmt.aprintf("POST %s failed (%d): %s", path, resp.status, raw_err, allocator = context.allocator)
+		return {}, fmt.aprintf("POST %s failed (%d): %s", path, resp.status, raw_err, allocator = context.allocator), false
 	}
 
 	if s.usage_seen {
@@ -1267,7 +1743,7 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 		thinking_sig = strings.clone(strings.to_string(s.sig_buf), alloc),
 		tool_calls   = calls,
 	}
-	return turn, ""
+	return turn, "", false
 }
 
 @(private = "file")
@@ -1358,7 +1834,7 @@ copilot_complete_text :: proc(
 	app.is_streaming = true
 	app.cancel = false
 
-	s, resp, herr := execute_streaming_request(app, api, path, payload, initiator, silent = true)
+	s, resp, herr, _ := execute_streaming_request(app, api, path, payload, initiator, silent = true)
 
 	app.is_streaming = false
 

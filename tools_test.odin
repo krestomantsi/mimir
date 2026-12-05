@@ -200,9 +200,10 @@ test_sierra_auth_and_models_parsing :: proc(t: ^testing.T) {
 	rep1, matches1, is_cmd1 := collect_completions(&dummy_app, "/login ", context.temp_allocator)
 	testing.expect_value(t, rep1, 7)
 	testing.expect(t, !is_cmd1)
-	testing.expect_value(t, len(matches1), 2)
+	testing.expect_value(t, len(matches1), 3)
 	testing.expect_value(t, matches1[0], "copilot")
 	testing.expect_value(t, matches1[1], "sierra")
+	testing.expect_value(t, matches1[2], "ollama")
 
 	rep2, matches2, _ := collect_completions(&dummy_app, "/login s", context.temp_allocator)
 	testing.expect_value(t, rep2, 7)
@@ -213,6 +214,39 @@ test_sierra_auth_and_models_parsing :: proc(t: ^testing.T) {
 	testing.expect_value(t, rep3, 7)
 	testing.expect_value(t, len(matches3), 1)
 	testing.expect_value(t, matches3[0], "copilot")
+
+	rep4, matches4, _ := collect_completions(&dummy_app, "/login o", context.temp_allocator)
+	testing.expect_value(t, rep4, 7)
+	testing.expect_value(t, len(matches4), 1)
+	testing.expect_value(t, matches4[0], "ollama")
+}
+
+@(test)
+test_ollama_auth_and_models_parsing :: proc(t: ^testing.T) {
+	ollama_auth := Copilot_Auth{provider = "ollama"}
+	testing.expect_value(t, auth_provider(ollama_auth), Provider.Ollama)
+	testing.expect(t, auth_has_credentials(ollama_auth))
+	testing.expect_value(t, copilot_base_url(ollama_auth, context.temp_allocator), OLLAMA_DEFAULT_BASE_URL)
+
+	custom_auth := Copilot_Auth{provider = "ollama", ollama_base_url = "192.168.1.10:11434/"}
+	testing.expect_value(t, copilot_base_url(custom_auth, context.temp_allocator), "http://192.168.1.10:11434")
+
+	tags_json := `{"models":[{"name":"inkling-2-mini:latest","details":{"family":"inkling2_loop","context_length":1048576},"capabilities":["completion","tools","thinking"]}]}`
+	models, err := ollama_parse_models_json(tags_json, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, len(models), 1)
+	testing.expect_value(t, models[0].id, "inkling-2-mini:latest")
+	testing.expect_value(t, models[0].vendor, "inkling2_loop")
+	testing.expect_value(t, models[0].capabilities.limits.max_context_window_tokens, i64(1048576))
+	testing.expect(t, models[0].capabilities.supports.tool_calls)
+
+	show_json := `{"parameters":"draft_num_predict 0\nnum_batch 512\nnum_ctx 500000\n"}`
+	testing.expect_value(t, ollama_parse_show_num_ctx(show_json), i64(500000))
+
+	la, lerr := parse_login_args({"ollama", "--url", "http://127.0.0.1:11434"})
+	testing.expect_value(t, lerr, "")
+	testing.expect_value(t, la.provider, Provider.Ollama)
+	testing.expect_value(t, la.base_url, "http://127.0.0.1:11434")
 }
 
 @(test)

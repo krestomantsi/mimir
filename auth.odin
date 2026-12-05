@@ -15,16 +15,19 @@ COPILOT_INTEGRATION_ID        :: "vscode-chat"
 COPILOT_API_VERSION           :: "2026-06-01"
 COPILOT_DEFAULT_BASE_URL      :: "https://api.individual.githubcopilot.com"
 SIERRA_DEFAULT_BASE_URL       :: "https://api.sierra.absconsulting.com"
+OLLAMA_DEFAULT_BASE_URL       :: "http://127.0.0.1:11434"
 
 Provider :: enum {
 	Copilot,
 	Sierra,
+	Ollama,
 }
 
 provider_name :: proc(p: Provider) -> string {
 	switch p {
 	case .Copilot: return "copilot"
 	case .Sierra:  return "sierra"
+	case .Ollama:  return "ollama"
 	}
 	return "copilot"
 }
@@ -35,18 +38,21 @@ parse_provider :: proc(s: string) -> (p: Provider, ok: bool) {
 		return .Copilot, true
 	case "sierra", "abs", "abs-sierra":
 		return .Sierra, true
+	case "ollama", "local":
+		return .Ollama, true
 	}
 	return .Copilot, false
 }
 
 Copilot_Auth :: struct {
-	provider:          string `json:"provider,omitempty"`, // "", "copilot", or "sierra"
+	provider:          string `json:"provider,omitempty"`, // "", "copilot", "sierra", or "ollama"
 	github_token:      string `json:"github_token,omitempty"`,
 	copilot_token:     string `json:"copilot_token,omitempty"`,
 	expires_at:        i64    `json:"expires_at,omitempty"`, // Unix timestamp (seconds)
 	enterprise_domain: string `json:"enterprise_domain,omitempty"`,
 	sierra_api_key:    string `json:"sierra_api_key,omitempty"`,
 	sierra_base_url:   string `json:"sierra_base_url,omitempty"`,
+	ollama_base_url:   string `json:"ollama_base_url,omitempty"`,
 }
 
 auth_provider :: proc(auth: Copilot_Auth) -> Provider {
@@ -61,12 +67,43 @@ auth_provider :: proc(auth: Copilot_Auth) -> Provider {
 
 auth_has_credentials :: proc(auth: Copilot_Auth) -> bool {
 	switch auth_provider(auth) {
+	case .Ollama:
+		return true
 	case .Sierra:
 		return len(auth.sierra_api_key) > 0
 	case .Copilot:
 		return len(auth.copilot_token) > 0
 	}
 	return false
+}
+
+ollama_normalize_base_url :: proc(raw: string, allocator := context.allocator) -> string {
+	trimmed := strings.trim_right(strings.trim_space(raw), "/")
+	if len(trimmed) == 0 {
+		return strings.clone(OLLAMA_DEFAULT_BASE_URL, allocator)
+	}
+	if !strings.has_prefix(trimmed, "http://") && !strings.has_prefix(trimmed, "https://") {
+		return fmt.aprintf("http://%s", trimmed, allocator = allocator)
+	}
+	return strings.clone(trimmed, allocator)
+}
+
+ollama_env_base_url :: proc(allocator := context.temp_allocator) -> (url: string, found: bool) {
+	if env_url, ok := os.lookup_env_alloc("OLLAMA_BASE_URL", context.temp_allocator); ok && len(strings.trim_space(env_url)) > 0 {
+		return ollama_normalize_base_url(env_url, allocator), true
+	}
+	if env_host, ok := os.lookup_env_alloc("OLLAMA_HOST", context.temp_allocator); ok && len(strings.trim_space(env_host)) > 0 {
+		return ollama_normalize_base_url(env_host, allocator), true
+	}
+	return "", false
+}
+
+ollama_headers :: proc(extra: []string = nil, allocator := context.temp_allocator) -> []string {
+	list := make([dynamic]string, 0, len(extra), allocator)
+	for h in extra {
+		append(&list, h)
+	}
+	return list[:]
 }
 
 sierra_headers :: proc(api_key: string, extra: []string = nil, allocator := context.temp_allocator) -> []string {
@@ -80,6 +117,8 @@ sierra_headers :: proc(api_key: string, extra: []string = nil, allocator := cont
 
 provider_headers :: proc(auth: Copilot_Auth, extra: []string = nil, allocator := context.temp_allocator) -> []string {
 	switch auth_provider(auth) {
+	case .Ollama:
+		return ollama_headers(extra, allocator)
 	case .Sierra:
 		return sierra_headers(auth.sierra_api_key, extra, allocator)
 	case .Copilot:
@@ -281,10 +320,11 @@ copilot_login_device_flow :: proc(enterprise_domain := "", allocator := context.
 	if len(rerr) > 0 {
 		return {}, rerr
 	}
-	// Preserve any existing Sierra credentials saved on disk while setting Copilot active.
+	// Preserve any existing Sierra/Ollama credentials saved on disk while setting Copilot active.
 	if existing, ok := copilot_load_saved_auth(allocator); ok {
 		refreshed.sierra_api_key = existing.sierra_api_key
 		refreshed.sierra_base_url = existing.sierra_base_url
+		refreshed.ollama_base_url = existing.ollama_base_url
 	}
 	refreshed.provider = strings.clone("copilot", allocator)
 	if serr := copilot_save_auth(refreshed); len(serr) > 0 {
@@ -333,6 +373,41 @@ sierra_login_api_key :: proc(api_key: string, base_url := "", allocator := conte
 		auth.sierra_base_url = ""
 	}
 
+	if serr := copilot_save_auth(auth); len(serr) > 0 {
+		fmt.eprintf("warning: %s\n", serr)
+	}
+	return auth, ""
+}
+
+ollama_login :: proc(base_url := "", allocator := context.allocator) -> (auth: Copilot_Auth, err_msg: string) {
+	endpoint := ""
+	if len(strings.trim_space(base_url)) > 0 {
+		endpoint = ollama_normalize_base_url(base_url, context.temp_allocator)
+	} else if env_url, ok := ollama_env_base_url(context.temp_allocator); ok {
+		endpoint = env_url
+	} else {
+		endpoint = OLLAMA_DEFAULT_BASE_URL
+	}
+
+	// Verify Ollama server is reachable via GET /api/tags before saving.
+	url := fmt.tprintf("%s/api/tags", endpoint)
+	resp, herr := http_request("GET", url, {"Accept: application/json"}, timeout_secs = 15, allocator = context.temp_allocator)
+	if len(herr) > 0 {
+		return {}, fmt.aprintf("Ollama connection failed (%s): %s", endpoint, herr, allocator = allocator)
+	}
+	if resp.status < 200 || resp.status >= 300 {
+		return {}, fmt.aprintf("Ollama /api/tags failed (%d): %s", resp.status, resp.body, allocator = allocator)
+	}
+
+	if existing, ok := copilot_load_saved_auth(allocator); ok {
+		auth = existing
+	}
+	auth.provider = strings.clone("ollama", allocator)
+	if endpoint != OLLAMA_DEFAULT_BASE_URL {
+		auth.ollama_base_url = strings.clone(endpoint, allocator)
+	} else {
+		auth.ollama_base_url = ""
+	}
 	if serr := copilot_save_auth(auth); len(serr) > 0 {
 		fmt.eprintf("warning: %s\n", serr)
 	}
@@ -391,6 +466,17 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 		pref, pref_valid = parse_provider(preferred_provider)
 	}
 
+	if pref_valid && pref == .Ollama {
+		if has_saved {
+			auth = saved
+		}
+		if env_url, found := ollama_env_base_url(allocator); found {
+			auth.ollama_base_url = env_url
+		}
+		auth.provider = strings.clone("ollama", allocator)
+		return auth, ""
+	}
+
 	if pref_valid && pref == .Sierra {
 		if has_saved {
 			auth = saved
@@ -437,6 +523,12 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 		} else if has_saved {
 			auth = saved
 			from_disk = true
+			if auth_provider(auth) == .Ollama {
+				if env_url, ufound := ollama_env_base_url(allocator); ufound {
+					auth.ollama_base_url = env_url
+				}
+				return auth, ""
+			}
 			if auth_provider(auth) == .Sierra {
 				if env_url, ufound := os.lookup_env_alloc("SIERRA_BASE_URL", context.temp_allocator); ufound && len(strings.trim_space(env_url)) > 0 {
 					auth.sierra_base_url = strings.clone(strings.trim_right(strings.trim_space(env_url), "/"), allocator)
@@ -472,7 +564,14 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 // Resolves base URL for the active provider.
 // For Copilot: extracts `proxy-ep=...;` from the Copilot token and rewrites `proxy.` -> `api.`.
 // For Sierra: returns `sierra_base_url` or SIERRA_DEFAULT_BASE_URL.
+// For Ollama: returns `ollama_base_url` or OLLAMA_DEFAULT_BASE_URL.
 copilot_base_url :: proc(auth: Copilot_Auth, allocator := context.allocator) -> string {
+	if auth_provider(auth) == .Ollama {
+		if len(auth.ollama_base_url) > 0 {
+			return ollama_normalize_base_url(auth.ollama_base_url, allocator)
+		}
+		return strings.clone(OLLAMA_DEFAULT_BASE_URL, allocator)
+	}
 	if auth_provider(auth) == .Sierra {
 		if len(auth.sierra_base_url) > 0 {
 			return strings.clone(strings.trim_right(auth.sierra_base_url, "/"), allocator)

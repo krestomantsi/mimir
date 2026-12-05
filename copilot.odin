@@ -104,6 +104,14 @@ copilot_find_model :: proc(app: ^App, model_id := "") -> (m: Copilot_Model, foun
 			return cand, true
 		}
 	}
+	if auth_provider(app.auth) == .Ollama && !strings.contains_rune(id, ':') {
+		with_latest := fmt.tprintf("%s:latest", id)
+		for cand in app.models {
+			if cand.id == with_latest {
+				return cand, true
+			}
+		}
+	}
 	return {}, false
 }
 
@@ -218,6 +226,79 @@ sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocato
 	return out, ""
 }
 
+Ollama_Tag_Model :: struct {
+	name:         string   `json:"name"`,
+	model:        string   `json:"model"`,
+	capabilities: []string `json:"capabilities"`,
+	details:      struct {
+		family:             string `json:"family"`,
+		parameter_size:     string `json:"parameter_size"`,
+		quantization_level: string `json:"quantization_level"`,
+		context_length:     i64    `json:"context_length"`,
+	} `json:"details"`,
+}
+
+ollama_parse_models_json :: proc(raw_json: string, allocator := context.allocator) -> (models: []Copilot_Model, err_msg: string) {
+	parsed: struct {
+		models: []Ollama_Tag_Model `json:"models"`,
+	}
+	if uerr := json.unmarshal_string(raw_json, &parsed, allocator = context.temp_allocator); uerr != nil {
+		return nil, fmt.aprintf("failed to parse Ollama /api/tags JSON: %v", uerr, allocator = allocator)
+	}
+	out := make([]Copilot_Model, len(parsed.models), allocator)
+	for om, i in parsed.models {
+		eps := make([]string, 1, allocator)
+		eps[0] = strings.clone("/v1/chat/completions", allocator)
+		id := om.name if len(om.name) > 0 else om.model
+		vendor := om.details.family if len(om.details.family) > 0 else "ollama"
+		has_tools := len(om.capabilities) == 0 // assume true if older Ollama omits capabilities
+		for cap in om.capabilities {
+			if cap == "tools" {
+				has_tools = true
+				break
+			}
+		}
+		out[i] = Copilot_Model{
+			id                   = strings.clone(id, allocator),
+			vendor               = strings.clone(vendor, allocator),
+			model_picker_enabled = true,
+			supported_endpoints  = eps,
+		}
+		out[i].capabilities.type = strings.clone("chat", allocator)
+		out[i].capabilities.limits.max_context_window_tokens = om.details.context_length
+		out[i].capabilities.supports.tool_calls = has_tools
+	}
+	return out, ""
+}
+
+// Extract explicit `num_ctx <N>` parameter override from Ollama's POST /api/show JSON response.
+ollama_parse_show_num_ctx :: proc(raw_json: string) -> i64 {
+	parsed: struct {
+		parameters: string `json:"parameters"`,
+	}
+	if json.unmarshal_string(raw_json, &parsed, allocator = context.temp_allocator) != nil {
+		return 0
+	}
+	for line in strings.split_lines_iterator(&parsed.parameters) {
+		fields := strings.fields(line, context.temp_allocator)
+		if len(fields) >= 2 && fields[0] == "num_ctx" {
+			val: i64 = 0
+			ok := true
+			for r in fields[1] {
+				if r < '0' || r > '9' {
+					ok = false
+					break
+				}
+				val = val * 10 + i64(r - '0')
+			}
+			if ok && val > 0 {
+				return val
+			}
+		}
+	}
+	return 0
+}
+
 // Lightweight bounded retry wrapper for non-streaming HTTP requests (e.g. /models, token refresh).
 http_request_with_retry :: proc(
 	method: string,
@@ -281,6 +362,38 @@ copilot_fetch_models :: proc(
 	app: ^App,
 	allocator := context.allocator,
 ) -> (models: []Copilot_Model, raw_json: string, err_msg: string) {
+	if auth_provider(app.auth) == .Ollama {
+		url := fmt.tprintf("%s/api/tags", app.base_url)
+		headers := ollama_headers({"Accept: application/json"})
+		resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 15, reuse_handle = app.curl, allocator = allocator)
+		if len(herr) > 0 {
+			return nil, "", herr
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			return nil, resp.body, fmt.aprintf("GET /api/tags failed (%d): %s", resp.status, resp.body, allocator = allocator)
+		}
+		parsed, perr := ollama_parse_models_json(resp.body, allocator)
+		if len(perr) > 0 {
+			return nil, resp.body, perr
+		}
+		// Enrich each local model with its configured Modelfile num_ctx (e.g. 500000) via /api/show.
+		show_url := fmt.tprintf("%s/api/show", app.base_url)
+		show_headers := ollama_headers({"Accept: application/json", "Content-Type: application/json"})
+		for &m in parsed {
+			var_b := strings.builder_make(context.temp_allocator)
+			strings.write_string(&var_b, `{"model":`)
+			write_json_string(&var_b, m.id)
+			strings.write_byte(&var_b, '}')
+			sresp, serr := http_request("POST", show_url, show_headers, body = strings.to_string(var_b), timeout_secs = 5, reuse_handle = app.curl, allocator = context.temp_allocator)
+			if len(serr) == 0 && sresp.status >= 200 && sresp.status < 300 {
+				if override_ctx := ollama_parse_show_num_ctx(sresp.body); override_ctx > 0 {
+					m.capabilities.limits.max_context_window_tokens = override_ctx
+				}
+			}
+		}
+		return parsed, resp.body, ""
+	}
+
 	if auth_provider(app.auth) == .Sierra {
 		url := fmt.tprintf("%s/v1/chat/completions/models", app.base_url)
 		headers := sierra_headers(app.auth.sierra_api_key, {"Accept: application/json"})
@@ -318,7 +431,8 @@ copilot_fetch_models :: proc(
 }
 
 copilot_resolve_api :: proc(app: ^App) -> API_Mode {
-	if auth_provider(app.auth) == .Sierra {
+	prov := auth_provider(app.auth)
+	if prov == .Sierra || prov == .Ollama {
 		return .Chat
 	}
 	if app.api != .Auto {
@@ -623,8 +737,10 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 		strings.write_byte(&b, '}')
 
 	case .Chat, .Auto:
-		is_sierra := auth_provider(app.auth) == .Sierra
-		path = "/v1/chat/completions" if is_sierra else "/chat/completions"
+		prov := auth_provider(app.auth)
+		is_sierra := prov == .Sierra
+		is_ollama := prov == .Ollama
+		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
 		if is_sierra {
@@ -632,8 +748,12 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 		} else {
 			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 			if len(app.thinking_level) > 0 {
+				effort := app.thinking_level
+				if is_ollama && effort == "off" {
+					effort = "none"
+				}
 				strings.write_string(&b, `,"reasoning_effort":`)
-				write_json_string(&b, app.thinking_level)
+				write_json_string(&b, effort)
 			}
 		}
 		strings.write_string(&b, `,"messages":[`)
@@ -658,7 +778,7 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 					strings.write_string(&b, `,"content":`)
 					write_json_string(&b, t.text)
 				}
-				if !is_sierra && len(t.thinking_sig) > 0 {
+				if !is_sierra && !is_ollama && len(t.thinking_sig) > 0 {
 					if len(t.thinking) > 0 {
 						strings.write_string(&b, `,"reasoning_text":`)
 						write_json_string(&b, t.thinking)
@@ -865,6 +985,7 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 				content:           string `json:"content"`,
 				reasoning_content: string `json:"reasoning_content"`,
 				reasoning_text:    string `json:"reasoning_text"`,
+				reasoning:         string `json:"reasoning"`,
 				reasoning_opaque:  string `json:"reasoning_opaque"`,
 				tool_calls:        []struct {
 					index:    int    `json:"index"`,
@@ -879,6 +1000,7 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 				content:           string `json:"content"`,
 				reasoning_content: string `json:"reasoning_content"`,
 				reasoning_text:    string `json:"reasoning_text"`,
+				reasoning:         string `json:"reasoning"`,
 				reasoning_opaque:  string `json:"reasoning_opaque"`,
 				tool_calls:        []struct {
 					index:    int    `json:"index"`,
@@ -929,10 +1051,12 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 		}
 		// Streaming responses populate `delta`; non-streaming responses populate `message`.
 		msg := ch.delta
-		if len(msg.content) == 0 && len(msg.reasoning_content) == 0 && len(msg.reasoning_text) == 0 && len(msg.reasoning_opaque) == 0 && len(msg.tool_calls) == 0 {
+		if len(msg.content) == 0 && len(msg.reasoning_content) == 0 && len(msg.reasoning_text) == 0 && len(msg.reasoning) == 0 && len(msg.reasoning_opaque) == 0 && len(msg.tool_calls) == 0 {
 			msg = ch.message
 		}
-		think := msg.reasoning_content if len(msg.reasoning_content) > 0 else msg.reasoning_text
+		think := msg.reasoning_content
+		if len(think) == 0 { think = msg.reasoning_text }
+		if len(think) == 0 { think = msg.reasoning }
 		if len(think) > 0 {
 			stream_mark_progress(s)
 			strings.write_string(&app.stream_think, think)
@@ -1299,6 +1423,14 @@ provider_stream_headers :: proc(app: ^App, initiator: string) -> []string {
 	auth_snap := owner.auth
 	sync.mutex_unlock(&owner.auth_mu)
 
+	if auth_provider(auth_snap) == .Ollama {
+		return ollama_headers(
+			{
+				"Accept: text/event-stream, application/json",
+				"Content-Type: application/json",
+			},
+		)
+	}
 	if auth_provider(auth_snap) == .Sierra {
 		return sierra_headers(
 			auth_snap.sierra_api_key,
@@ -1791,8 +1923,10 @@ build_simple_text_request_json :: proc(
 		strings.write_string(&b, `}]}`)
 
 	case .Chat, .Auto:
-		is_sierra := auth_provider(app.auth) == .Sierra
-		path = "/v1/chat/completions" if is_sierra else "/chat/completions"
+		prov := auth_provider(app.auth)
+		is_sierra := prov == .Sierra
+		is_ollama := prov == .Ollama
+		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
 		if is_sierra {
@@ -1800,8 +1934,12 @@ build_simple_text_request_json :: proc(
 		} else {
 			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 			if len(app.thinking_level) > 0 {
+				effort := app.thinking_level
+				if is_ollama && effort == "off" {
+					effort = "none"
+				}
 				strings.write_string(&b, `,"reasoning_effort":`)
-				write_json_string(&b, app.thinking_level)
+				write_json_string(&b, effort)
 			}
 		}
 		strings.write_string(&b, `,"messages":[`)

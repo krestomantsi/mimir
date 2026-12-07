@@ -1439,6 +1439,9 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 		)
 	case .Model:
 		if len(fields) > 1 {
+			if fields[1] != app.model {
+				app.stats.total_cost_usd = 0
+			}
 			app.model = strings.clone(fields[1], context.allocator)
 			ui_info(app, "model set to %s", app.model)
 		} else {
@@ -1520,6 +1523,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 			app.preferred_provider = strings.clone(target_name, context.allocator)
 			app.base_url = copilot_base_url(auth, context.allocator)
 			app.models = nil
+			app.stats.total_cost_usd = 0
 			// Persist active provider choice in auth.json if we have saved auth on disk.
 			if saved, ok := copilot_load_saved_auth(context.temp_allocator); ok {
 				saved.provider = target_name

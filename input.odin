@@ -33,8 +33,8 @@ SLASH_COMMANDS :: [?]Slash_Command_Spec{
 	{"/settings", "/settings", false},
 	{"/save-settings", "/save-settings", false},
 	{"/system-prompt", "/system-prompt", false},
-	{"/login", "/login [copilot|sierra|ollama] [--enterprise <domain>] [--url <url>]", true},
-	{"/provider", "/provider [copilot|sierra|ollama]", true},
+	{"/login", "/login [copilot|gemini|sierra|ollama] [--enterprise <domain>] [--url <url>]", true},
+	{"/provider", "/provider [copilot|gemini|sierra|ollama]", true},
 	{"/sessions", "/sessions [query]", true},
 	{"/save", "/save [id]", true},
 	{"/restore", "/restore [id|#|last]", true},
@@ -322,13 +322,13 @@ collect_completions :: proc(
 			}
 		}
 	case .Login:
-		for opt in ([?]string{"copilot", "sierra", "ollama"}) {
+		for opt in ([?]string{"copilot", "gemini", "sierra", "ollama"}) {
 			if strings.has_prefix(opt, prefix) {
 				append(&matches, opt)
 			}
 		}
 	case .Provider:
-		for opt in ([?]string{"copilot", "sierra", "ollama"}) {
+		for opt in ([?]string{"copilot", "gemini", "sierra", "ollama"}) {
 			if strings.has_prefix(opt, prefix) {
 				append(&matches, opt)
 			}

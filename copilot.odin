@@ -24,9 +24,10 @@ Role :: enum {
 }
 
 Tool_Call :: struct {
-	id:        string,
-	name:      string,
-	arguments: string,
+	id:          string,
+	name:        string,
+	arguments:   string,
+	thought_sig: string, // Gemini extra_content.google.thought_signature
 }
 
 Turn :: struct {
@@ -299,6 +300,41 @@ ollama_parse_show_num_ctx :: proc(raw_json: string) -> i64 {
 	return 0
 }
 
+gemini_parse_models_json :: proc(raw_json: string, allocator := context.allocator) -> (models: []Copilot_Model, err_msg: string) {
+	parsed: struct {
+		data: []struct {
+			id:       string `json:"id"`,
+			owned_by: string `json:"owned_by"`,
+		} `json:"data"`,
+	}
+	if uerr := json.unmarshal_string(raw_json, &parsed, allocator = context.temp_allocator); uerr != nil {
+		return nil, fmt.aprintf("failed to parse Gemini /models JSON: %v", uerr, allocator = allocator)
+	}
+	out := make([dynamic]Copilot_Model, 0, len(parsed.data), allocator)
+	for gm in parsed.data {
+		id := strings.trim_prefix(gm.id, "models/")
+		if len(id) == 0 {
+			continue
+		}
+		eps := make([]string, 1, allocator)
+		eps[0] = strings.clone("/chat/completions", allocator)
+		vendor := gm.owned_by if len(gm.owned_by) > 0 else "google"
+		m := Copilot_Model{
+			id                   = strings.clone(id, allocator),
+			vendor               = strings.clone(vendor, allocator),
+			model_picker_enabled = true,
+			supported_endpoints  = eps,
+		}
+		m.capabilities.type = strings.clone("chat", allocator)
+		m.capabilities.supports.tool_calls = true
+		if strings.has_prefix(id, "gemini-") {
+			m.capabilities.limits.max_context_window_tokens = 1_048_576
+		}
+		append(&out, m)
+	}
+	return out[:], ""
+}
+
 // Lightweight bounded retry wrapper for non-streaming HTTP requests (e.g. /models, token refresh).
 http_request_with_retry :: proc(
 	method: string,
@@ -411,6 +447,23 @@ copilot_fetch_models :: proc(
 		return parsed, resp.body, ""
 	}
 
+	if auth_provider(app.auth) == .Gemini {
+		url := fmt.tprintf("%s/models", app.base_url)
+		headers := gemini_headers(app.auth.gemini_api_key, {"Accept: application/json"})
+		resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
+		if len(herr) > 0 {
+			return nil, "", herr
+		}
+		if resp.status < 200 || resp.status >= 300 {
+			return nil, resp.body, fmt.aprintf("GET /models failed (%d): %s", resp.status, resp.body, allocator = allocator)
+		}
+		parsed, perr := gemini_parse_models_json(resp.body, allocator)
+		if len(perr) > 0 {
+			return nil, resp.body, perr
+		}
+		return parsed, resp.body, ""
+	}
+
 	url := fmt.tprintf("%s/models", app.base_url)
 	headers := copilot_headers(app.auth.copilot_token, {"Accept: application/json"})
 	resp, herr := http_request_with_retry("GET", url, headers, timeout_secs = 30, reuse_handle = app.curl, allocator = allocator)
@@ -432,7 +485,7 @@ copilot_fetch_models :: proc(
 
 copilot_resolve_api :: proc(app: ^App) -> API_Mode {
 	prov := auth_provider(app.auth)
-	if prov == .Sierra || prov == .Ollama {
+	if prov == .Sierra || prov == .Ollama || prov == .Gemini {
 		return .Chat
 	}
 	if app.api != .Auto {
@@ -740,6 +793,7 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 		prov := auth_provider(app.auth)
 		is_sierra := prov == .Sierra
 		is_ollama := prov == .Ollama
+		is_gemini := prov == .Gemini
 		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
@@ -749,7 +803,7 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 			if len(app.thinking_level) > 0 {
 				effort := app.thinking_level
-				if is_ollama && effort == "off" {
+				if (is_ollama || is_gemini) && effort == "off" {
 					effort = "none"
 				}
 				strings.write_string(&b, `,"reasoning_effort":`)
@@ -778,7 +832,7 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 					strings.write_string(&b, `,"content":`)
 					write_json_string(&b, t.text)
 				}
-				if !is_sierra && !is_ollama && len(t.thinking_sig) > 0 {
+				if !is_sierra && !is_ollama && !is_gemini && len(t.thinking_sig) > 0 {
 					if len(t.thinking) > 0 {
 						strings.write_string(&b, `,"reasoning_text":`)
 						write_json_string(&b, t.thinking)
@@ -796,7 +850,13 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 						write_json_string(&b, call.name)
 						strings.write_string(&b, `,"arguments":`)
 						write_json_string(&b, call.arguments if len(call.arguments) > 0 else "{}")
-						strings.write_string(&b, `}}`)
+						strings.write_byte(&b, '}')
+						if is_gemini && len(call.thought_sig) > 0 {
+							strings.write_string(&b, `,"extra_content":{"google":{"thought_signature":`)
+							write_json_string(&b, call.thought_sig)
+							strings.write_string(&b, `}}`)
+						}
+						strings.write_byte(&b, '}')
 					}
 					strings.write_byte(&b, ']')
 				}
@@ -832,9 +892,10 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 // --- Streaming SSE parser directly mutating App streaming state ---
 
 Pending_Call_Buf :: struct {
-	id:   string,
-	name: string,
-	args: strings.Builder,
+	id:          string,
+	name:        string,
+	args:        strings.Builder,
+	thought_sig: string,
 }
 
 Stream_Abort_Reason :: enum {
@@ -994,6 +1055,11 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 						name:      string `json:"name"`,
 						arguments: string `json:"arguments"`,
 					} `json:"function"`,
+					extra_content: struct {
+						google: struct {
+							thought_signature: string `json:"thought_signature"`,
+						} `json:"google"`,
+					} `json:"extra_content"`,
 				} `json:"tool_calls"`,
 			} `json:"delta"`,
 			message: struct {
@@ -1009,6 +1075,11 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 						name:      string `json:"name"`,
 						arguments: string `json:"arguments"`,
 					} `json:"function"`,
+					extra_content: struct {
+						google: struct {
+							thought_signature: string `json:"thought_signature"`,
+						} `json:"google"`,
+					} `json:"extra_content"`,
 				} `json:"tool_calls"`,
 			} `json:"message"`,
 		} `json:"choices"`,
@@ -1085,6 +1156,9 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 			if len(tc.function.arguments) > 0 {
 				stream_mark_progress(s)
 				strings.write_string(&slot.args, tc.function.arguments)
+			}
+			if len(tc.extra_content.google.thought_signature) > 0 {
+				slot.thought_sig = strings.clone(tc.extra_content.google.thought_signature, context.temp_allocator)
 			}
 		}
 	}
@@ -1434,6 +1508,15 @@ provider_stream_headers :: proc(app: ^App, initiator: string) -> []string {
 	if auth_provider(auth_snap) == .Sierra {
 		return sierra_headers(
 			auth_snap.sierra_api_key,
+			{
+				"Accept: text/event-stream, application/json",
+				"Content-Type: application/json",
+			},
+		)
+	}
+	if auth_provider(auth_snap) == .Gemini {
+		return gemini_headers(
+			auth_snap.gemini_api_key,
 			{
 				"Accept: text/event-stream, application/json",
 				"Content-Type: application/json",
@@ -1861,9 +1944,10 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 		calls = make([]Tool_Call, len(s.calls), alloc)
 		for c, i in s.calls {
 			calls[i] = Tool_Call {
-				id        = strings.clone(c.id, alloc),
-				name      = strings.clone(c.name, alloc),
-				arguments = strings.clone(strings.to_string(c.args), alloc),
+				id          = strings.clone(c.id, alloc),
+				name        = strings.clone(c.name, alloc),
+				arguments   = strings.clone(strings.to_string(c.args), alloc),
+				thought_sig = strings.clone(c.thought_sig, alloc) if len(c.thought_sig) > 0 else "",
 			}
 		}
 	}
@@ -1926,6 +2010,7 @@ build_simple_text_request_json :: proc(
 		prov := auth_provider(app.auth)
 		is_sierra := prov == .Sierra
 		is_ollama := prov == .Ollama
+		is_gemini := prov == .Gemini
 		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
@@ -1935,7 +2020,7 @@ build_simple_text_request_json :: proc(
 			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 			if len(app.thinking_level) > 0 {
 				effort := app.thinking_level
-				if is_ollama && effort == "off" {
+				if (is_ollama || is_gemini) && effort == "off" {
 					effort = "none"
 				}
 				strings.write_string(&b, `,"reasoning_effort":`)

@@ -16,11 +16,13 @@ COPILOT_API_VERSION           :: "2026-06-01"
 COPILOT_DEFAULT_BASE_URL      :: "https://api.individual.githubcopilot.com"
 SIERRA_DEFAULT_BASE_URL       :: "https://api.sierra.absconsulting.com"
 OLLAMA_DEFAULT_BASE_URL       :: "http://127.0.0.1:11434"
+GEMINI_DEFAULT_BASE_URL       :: "https://generativelanguage.googleapis.com/v1beta/openai"
 
 Provider :: enum {
 	Copilot,
 	Sierra,
 	Ollama,
+	Gemini,
 }
 
 provider_name :: proc(p: Provider) -> string {
@@ -28,6 +30,7 @@ provider_name :: proc(p: Provider) -> string {
 	case .Copilot: return "copilot"
 	case .Sierra:  return "sierra"
 	case .Ollama:  return "ollama"
+	case .Gemini:  return "gemini"
 	}
 	return "copilot"
 }
@@ -40,12 +43,14 @@ parse_provider :: proc(s: string) -> (p: Provider, ok: bool) {
 		return .Sierra, true
 	case "ollama", "local":
 		return .Ollama, true
+	case "gemini", "google", "google-gemini":
+		return .Gemini, true
 	}
 	return .Copilot, false
 }
 
 Copilot_Auth :: struct {
-	provider:          string `json:"provider,omitempty"`, // "", "copilot", "sierra", or "ollama"
+	provider:          string `json:"provider,omitempty"`, // "", "copilot", "sierra", "ollama", or "gemini"
 	github_token:      string `json:"github_token,omitempty"`,
 	copilot_token:     string `json:"copilot_token,omitempty"`,
 	expires_at:        i64    `json:"expires_at,omitempty"`, // Unix timestamp (seconds)
@@ -53,6 +58,8 @@ Copilot_Auth :: struct {
 	sierra_api_key:    string `json:"sierra_api_key,omitempty"`,
 	sierra_base_url:   string `json:"sierra_base_url,omitempty"`,
 	ollama_base_url:   string `json:"ollama_base_url,omitempty"`,
+	gemini_api_key:    string `json:"gemini_api_key,omitempty"`,
+	gemini_base_url:   string `json:"gemini_base_url,omitempty"`,
 }
 
 auth_provider :: proc(auth: Copilot_Auth) -> Provider {
@@ -61,6 +68,9 @@ auth_provider :: proc(auth: Copilot_Auth) -> Provider {
 	}
 	if len(auth.sierra_api_key) > 0 && len(auth.github_token) == 0 && len(auth.copilot_token) == 0 {
 		return .Sierra
+	}
+	if len(auth.gemini_api_key) > 0 && len(auth.github_token) == 0 && len(auth.copilot_token) == 0 {
+		return .Gemini
 	}
 	return .Copilot
 }
@@ -71,6 +81,8 @@ auth_has_credentials :: proc(auth: Copilot_Auth) -> bool {
 		return true
 	case .Sierra:
 		return len(auth.sierra_api_key) > 0
+	case .Gemini:
+		return len(auth.gemini_api_key) > 0
 	case .Copilot:
 		return len(auth.copilot_token) > 0
 	}
@@ -115,12 +127,33 @@ sierra_headers :: proc(api_key: string, extra: []string = nil, allocator := cont
 	return list[:]
 }
 
+gemini_env_api_key :: proc(allocator := context.temp_allocator) -> (key: string, found: bool) {
+	if env_key, ok := os.lookup_env_alloc("GEMINI_API_KEY", context.temp_allocator); ok && len(strings.trim_space(env_key)) > 0 {
+		return strings.clone(strings.trim_space(env_key), allocator), true
+	}
+	if env_key, ok := os.lookup_env_alloc("GOOGLE_API_KEY", context.temp_allocator); ok && len(strings.trim_space(env_key)) > 0 {
+		return strings.clone(strings.trim_space(env_key), allocator), true
+	}
+	return "", false
+}
+
+gemini_headers :: proc(api_key: string, extra: []string = nil, allocator := context.temp_allocator) -> []string {
+	list := make([dynamic]string, 0, 1 + len(extra), allocator)
+	append(&list, fmt.aprintf("Authorization: Bearer %s", api_key, allocator = allocator))
+	for h in extra {
+		append(&list, h)
+	}
+	return list[:]
+}
+
 provider_headers :: proc(auth: Copilot_Auth, extra: []string = nil, allocator := context.temp_allocator) -> []string {
 	switch auth_provider(auth) {
 	case .Ollama:
 		return ollama_headers(extra, allocator)
 	case .Sierra:
 		return sierra_headers(auth.sierra_api_key, extra, allocator)
+	case .Gemini:
+		return gemini_headers(auth.gemini_api_key, extra, allocator)
 	case .Copilot:
 		return copilot_headers(auth.copilot_token, extra, allocator)
 	}
@@ -187,7 +220,8 @@ copilot_load_saved_auth :: proc(allocator := context.allocator) -> (auth: Copilo
 	}
 	has_copilot := len(auth.github_token) > 0 || len(auth.copilot_token) > 0
 	has_sierra := len(auth.sierra_api_key) > 0
-	return auth, has_copilot || has_sierra
+	has_gemini := len(auth.gemini_api_key) > 0
+	return auth, has_copilot || has_sierra || has_gemini
 }
 
 @(private = "file")
@@ -320,11 +354,13 @@ copilot_login_device_flow :: proc(enterprise_domain := "", allocator := context.
 	if len(rerr) > 0 {
 		return {}, rerr
 	}
-	// Preserve any existing Sierra/Ollama credentials saved on disk while setting Copilot active.
+	// Preserve any existing Sierra/Ollama/Gemini credentials saved on disk while setting Copilot active.
 	if existing, ok := copilot_load_saved_auth(allocator); ok {
 		refreshed.sierra_api_key = existing.sierra_api_key
 		refreshed.sierra_base_url = existing.sierra_base_url
 		refreshed.ollama_base_url = existing.ollama_base_url
+		refreshed.gemini_api_key = existing.gemini_api_key
+		refreshed.gemini_base_url = existing.gemini_base_url
 	}
 	refreshed.provider = strings.clone("copilot", allocator)
 	if serr := copilot_save_auth(refreshed); len(serr) > 0 {
@@ -414,6 +450,48 @@ ollama_login :: proc(base_url := "", allocator := context.allocator) -> (auth: C
 	return auth, ""
 }
 
+gemini_login_api_key :: proc(api_key: string, base_url := "", allocator := context.allocator) -> (auth: Copilot_Auth, err_msg: string) {
+	trimmed := strings.trim_space(api_key)
+	if len(trimmed) == 0 {
+		return {}, "empty Gemini API key"
+	}
+	endpoint := strings.trim_right(strings.trim_space(base_url), "/")
+	if len(endpoint) == 0 {
+		endpoint = GEMINI_DEFAULT_BASE_URL
+	}
+
+	// Verify key against GET /models before saving.
+	url := fmt.tprintf("%s/models", endpoint)
+	headers := gemini_headers(trimmed, {"Accept: application/json"})
+	resp, herr := http_request("GET", url, headers, timeout_secs = 30, allocator = context.temp_allocator)
+	if len(herr) > 0 {
+		return {}, fmt.aprintf("Gemini login failed: %s", herr, allocator = allocator)
+	}
+	if resp.status < 200 || resp.status >= 300 {
+		return {}, fmt.aprintf("Gemini API key verification failed (%d): %s", resp.status, resp.body, allocator = allocator)
+	}
+	if len(resp.body) > 0 {
+		if _, perr := gemini_parse_models_json(resp.body, context.temp_allocator); len(perr) > 0 {
+			return {}, fmt.aprintf("Gemini API key verification failed (invalid models response): %s", perr, allocator = allocator)
+		}
+	}
+
+	if existing, ok := copilot_load_saved_auth(allocator); ok {
+		auth = existing
+	}
+	auth.provider = strings.clone("gemini", allocator)
+	auth.gemini_api_key = strings.clone(trimmed, allocator)
+	if endpoint != GEMINI_DEFAULT_BASE_URL {
+		auth.gemini_base_url = strings.clone(endpoint, allocator)
+	} else {
+		auth.gemini_base_url = ""
+	}
+	if serr := copilot_save_auth(auth); len(serr) > 0 {
+		fmt.eprintf("warning: %s\n", serr)
+	}
+	return auth, ""
+}
+
 copilot_refresh_token :: proc(auth: Copilot_Auth, allocator := context.allocator) -> (out: Copilot_Auth, err_msg: string) {
 	if len(auth.github_token) == 0 {
 		return {}, "missing GitHub OAuth token; run `mimir login` first"
@@ -494,6 +572,23 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 		return auth, ""
 	}
 
+	if pref_valid && pref == .Gemini {
+		if has_saved {
+			auth = saved
+		}
+		if env_key, found := gemini_env_api_key(allocator); found {
+			auth.gemini_api_key = env_key
+		}
+		if env_url, found := os.lookup_env_alloc("GEMINI_BASE_URL", context.temp_allocator); found && len(strings.trim_space(env_url)) > 0 {
+			auth.gemini_base_url = strings.clone(strings.trim_right(strings.trim_space(env_url), "/"), allocator)
+		}
+		auth.provider = strings.clone("gemini", allocator)
+		if len(auth.gemini_api_key) == 0 {
+			return {}, "not logged in to Gemini; run `mimir login gemini` or set GEMINI_API_KEY"
+		}
+		return auth, ""
+	}
+
 	if pref_valid && pref == .Copilot {
 		if env_tok, found := os.lookup_env_alloc("COPILOT_GITHUB_TOKEN", context.temp_allocator); found && len(env_tok) > 0 {
 			auth.github_token = strings.clone(env_tok, allocator)
@@ -517,6 +612,16 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 				auth.sierra_base_url = strings.clone(strings.trim_right(strings.trim_space(env_url), "/"), allocator)
 			}
 			return auth, ""
+		} else if env_key, found := gemini_env_api_key(allocator); found {
+			if has_saved {
+				auth = saved
+			}
+			auth.provider = strings.clone("gemini", allocator)
+			auth.gemini_api_key = env_key
+			if env_url, ufound := os.lookup_env_alloc("GEMINI_BASE_URL", context.temp_allocator); ufound && len(strings.trim_space(env_url)) > 0 {
+				auth.gemini_base_url = strings.clone(strings.trim_right(strings.trim_space(env_url), "/"), allocator)
+			}
+			return auth, ""
 		} else if env_tok, found := os.lookup_env_alloc("COPILOT_GITHUB_TOKEN", context.temp_allocator); found && len(env_tok) > 0 {
 			auth.provider = strings.clone("copilot", allocator)
 			auth.github_token = strings.clone(env_tok, allocator)
@@ -538,11 +643,20 @@ copilot_resolve_auth :: proc(preferred_provider := "", allocator := context.allo
 				}
 				return {}, "not logged in to SIERRA; run `mimir login sierra` or set SIERRA_API_KEY"
 			}
+			if auth_provider(auth) == .Gemini {
+				if env_url, ufound := os.lookup_env_alloc("GEMINI_BASE_URL", context.temp_allocator); ufound && len(strings.trim_space(env_url)) > 0 {
+					auth.gemini_base_url = strings.clone(strings.trim_right(strings.trim_space(env_url), "/"), allocator)
+				}
+				if len(auth.gemini_api_key) > 0 {
+					return auth, ""
+				}
+				return {}, "not logged in to Gemini; run `mimir login gemini` or set GEMINI_API_KEY"
+			}
 		} else if pi_saved, ok := try_load_pi_auth(allocator); ok {
 			auth = pi_saved
 			auth.provider = strings.clone("copilot", allocator)
 		} else {
-			return {}, "not logged in; run `mimir login` (Copilot) or `mimir login sierra` (SIERRA), or set COPILOT_GITHUB_TOKEN / SIERRA_API_KEY"
+			return {}, "not logged in; run `mimir login` (Copilot), `mimir login gemini`, or `mimir login sierra`, or set COPILOT_GITHUB_TOKEN / GEMINI_API_KEY / SIERRA_API_KEY"
 		}
 	}
 
@@ -577,6 +691,12 @@ copilot_base_url :: proc(auth: Copilot_Auth, allocator := context.allocator) -> 
 			return strings.clone(strings.trim_right(auth.sierra_base_url, "/"), allocator)
 		}
 		return strings.clone(SIERRA_DEFAULT_BASE_URL, allocator)
+	}
+	if auth_provider(auth) == .Gemini {
+		if len(auth.gemini_base_url) > 0 {
+			return strings.clone(strings.trim_right(auth.gemini_base_url, "/"), allocator)
+		}
+		return strings.clone(GEMINI_DEFAULT_BASE_URL, allocator)
 	}
 	if idx := strings.index(auth.copilot_token, "proxy-ep="); idx >= 0 {
 		rest := auth.copilot_token[idx + len("proxy-ep="):]

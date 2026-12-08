@@ -200,10 +200,11 @@ test_sierra_auth_and_models_parsing :: proc(t: ^testing.T) {
 	rep1, matches1, is_cmd1 := collect_completions(&dummy_app, "/login ", context.temp_allocator)
 	testing.expect_value(t, rep1, 7)
 	testing.expect(t, !is_cmd1)
-	testing.expect_value(t, len(matches1), 3)
+	testing.expect_value(t, len(matches1), 4)
 	testing.expect_value(t, matches1[0], "copilot")
-	testing.expect_value(t, matches1[1], "sierra")
-	testing.expect_value(t, matches1[2], "ollama")
+	testing.expect_value(t, matches1[1], "gemini")
+	testing.expect_value(t, matches1[2], "sierra")
+	testing.expect_value(t, matches1[3], "ollama")
 
 	rep2, matches2, _ := collect_completions(&dummy_app, "/login s", context.temp_allocator)
 	testing.expect_value(t, rep2, 7)
@@ -247,6 +248,49 @@ test_ollama_auth_and_models_parsing :: proc(t: ^testing.T) {
 	testing.expect_value(t, lerr, "")
 	testing.expect_value(t, la.provider, Provider.Ollama)
 	testing.expect_value(t, la.base_url, "http://127.0.0.1:11434")
+}
+
+@(test)
+test_gemini_auth_and_models_parsing :: proc(t: ^testing.T) {
+	p, pok := parse_provider("gemini")
+	testing.expect(t, pok)
+	testing.expect_value(t, p, Provider.Gemini)
+	p2, pok2 := parse_provider("google")
+	testing.expect(t, pok2)
+	testing.expect_value(t, p2, Provider.Gemini)
+
+	gemini_auth := Copilot_Auth{
+		provider       = "gemini",
+		gemini_api_key = "AIzaSyTestKey123",
+	}
+	testing.expect_value(t, auth_provider(gemini_auth), Provider.Gemini)
+	testing.expect(t, auth_has_credentials(gemini_auth))
+	testing.expect_value(t, copilot_base_url(gemini_auth, context.temp_allocator), GEMINI_DEFAULT_BASE_URL)
+
+	hdrs := gemini_headers(gemini_auth.gemini_api_key, {"Accept: application/json"}, context.temp_allocator)
+	testing.expect_value(t, len(hdrs), 2)
+	testing.expect_value(t, hdrs[0], "Authorization: Bearer AIzaSyTestKey123")
+
+	sample_json := `{"object":"list","data":[{"id":"models/gemini-2.5-flash","object":"model","owned_by":"google"},{"id":"models/gemini-2.5-pro","object":"model","owned_by":"google"}]}`
+	models, err := gemini_parse_models_json(sample_json, context.temp_allocator)
+	testing.expect_value(t, err, "")
+	testing.expect_value(t, len(models), 2)
+	testing.expect_value(t, models[0].id, "gemini-2.5-flash")
+	testing.expect_value(t, models[0].vendor, "google")
+	testing.expect_value(t, models[0].capabilities.limits.max_context_window_tokens, i64(1_048_576))
+	testing.expect(t, models[0].capabilities.supports.tool_calls)
+	testing.expect_value(t, models[1].id, "gemini-2.5-pro")
+
+	la, lerr := parse_login_args({"gemini", "--key", "AIzaSecret", "--url", "https://proxy.example.com/openai"})
+	testing.expect_value(t, lerr, "")
+	testing.expect_value(t, la.provider, Provider.Gemini)
+	testing.expect_value(t, la.api_key, "AIzaSecret")
+	testing.expect_value(t, la.base_url, "https://proxy.example.com/openai")
+
+	la2, lerr2 := parse_login_args({"gemini", "AIzaPositional"})
+	testing.expect_value(t, lerr2, "")
+	testing.expect_value(t, la2.provider, Provider.Gemini)
+	testing.expect_value(t, la2.api_key, "AIzaPositional")
 }
 
 @(test)

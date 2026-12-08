@@ -449,6 +449,20 @@ app_sync_default_model_for_provider :: proc(app: ^App, announce := false) {
 		}
 	}
 	prov := auth_provider(app.auth)
+	if prov == .Gemini {
+		picked := app.models[0].id
+		for m in app.models {
+			if m.id == "gemini-2.5-flash" {
+				picked = m.id
+				break
+			}
+		}
+		app.model = strings.clone(picked, context.allocator)
+		if announce {
+			ui_info(app, "default model set to %s (use /models to see all %s models)", app.model, provider_name(prov))
+		}
+		return
+	}
 	if prov == .Sierra || prov == .Ollama {
 		app.model = strings.clone(app.models[0].id, context.allocator)
 		if announce {
@@ -944,6 +958,8 @@ Usage:
   mimir theme [name] [--save]              List or set color theme
   mimir system-prompt [flags]              Print the effective system prompt to stdout
   mimir login [copilot] [--enterprise <d>] Authenticate with GitHub Copilot OAuth device flow
+  mimir login gemini [--key <key>] [--url <url>]
+                                           Authenticate with Google Gemini API key
   mimir login sierra [--key <key>] [--url <url>]
                                            Authenticate with ABS SIERRA API key
   mimir login ollama [--url <url>]         Connect to a local or remote Ollama server (default: http://127.0.0.1:11434)
@@ -954,7 +970,7 @@ Interactive commands (Tab to autocomplete):
   /think off|low|medium|high              Set reasoning/thinking level
   /theme [name]                           List or switch color theme
   /models                                 List available models
-  /provider [copilot|sierra|ollama]       Show or switch active provider
+  /provider [copilot|gemini|sierra|ollama] Show or switch active provider
   /sessions [query]                       List saved sessions (grouped by project, optional filter)
   /save [id]                              Save current session (auto-saved after each turn)
   /restore [id|#|last]                    Restore a saved session (default: last)
@@ -970,13 +986,15 @@ Interactive commands (Tab to autocomplete):
   /settings                               Show active settings
   /save-settings                          Save current settings to settings.json
   /system-prompt                          Print the effective system prompt to stdout
-  /login [copilot|sierra|ollama] [opts]   Authenticate/connect with Copilot, SIERRA, or Ollama
+  /login [copilot|gemini|sierra|ollama] [opts]
+                                          Authenticate/connect with Copilot, Gemini, SIERRA, or Ollama
   /clear                                  Start a fresh session
   /quit                                   Exit
 
 Flags:
-  -p, --provider copilot|sierra|ollama    Select provider (default: active login)
-  -m, --model <id>                        Model ID (default: gpt-6-luna for Copilot, first model for SIERRA)
+  -p, --provider copilot|gemini|sierra|ollama
+                                          Select provider (default: active login)
+  -m, --model <id>                        Model ID (default: gpt-6-luna for Copilot, gemini-2.5-flash for Gemini)
   --api auto|chat|responses|messages      Force wire protocol (default: auto)
   -t, --think off|low|medium|high         Enable model reasoning/thinking display
   --theme <name>                          Select color theme (default, deepwhite, tokyonight, ...)
@@ -988,8 +1006,8 @@ Flags:
   --save-settings                         Persist flag values to settings.json
 
 Auth resolution order:
-  1. SIERRA_API_KEY / COPILOT_GITHUB_TOKEN environment variables
-  2. ~/.config/mimir/auth.json (created by 'mimir login' or 'mimir login sierra')
+  1. SIERRA_API_KEY / GEMINI_API_KEY (or GOOGLE_API_KEY) / COPILOT_GITHUB_TOKEN environment variables
+  2. ~/.config/mimir/auth.json (created by 'mimir login', 'mimir login gemini', or 'mimir login sierra')
   3. ~/.pi/agent/auth.json (fallback if already authenticated in pi)`,
 	)
 }
@@ -1010,6 +1028,8 @@ parse_login_args :: proc(args: []string) -> (out: Login_Args, err_msg: string) {
 			out.provider = .Sierra
 		case a == "ollama" || a == "local" || a == "--ollama":
 			out.provider = .Ollama
+		case a == "gemini" || a == "google" || a == "google-gemini" || a == "--gemini":
+			out.provider = .Gemini
 		case a == "copilot" || a == "github" || a == "github-copilot" || a == "--copilot":
 			out.provider = .Copilot
 		case a == "--enterprise":
@@ -1023,7 +1043,9 @@ parse_login_args :: proc(args: []string) -> (out: Login_Args, err_msg: string) {
 				return {}, "missing value for --key"
 			}
 			out.api_key = args[i + 1]
-			out.provider = .Sierra
+			if out.provider != .Gemini {
+				out.provider = .Sierra
+			}
 			i += 1
 		case a == "--url" || a == "--base-url":
 			if i + 1 >= len(args) {
@@ -1032,7 +1054,7 @@ parse_login_args :: proc(args: []string) -> (out: Login_Args, err_msg: string) {
 			out.base_url = args[i + 1]
 			i += 1
 		case !strings.has_prefix(a, "-"):
-			if out.provider == .Sierra && len(out.api_key) == 0 {
+			if (out.provider == .Sierra || out.provider == .Gemini) && len(out.api_key) == 0 {
 				out.api_key = a
 			} else if out.provider == .Ollama && len(out.base_url) == 0 {
 				out.base_url = a
@@ -1051,8 +1073,50 @@ parse_login_args :: proc(args: []string) -> (out: Login_Args, err_msg: string) {
 perform_login :: proc(app: ^App, args: []string, interactive: bool) -> (ok: bool) {
 	parsed, perr := parse_login_args(args)
 	if len(perr) > 0 {
-		ui_error(app, fmt.tprintf("%s (usage: login [copilot [--enterprise <domain>] | sierra [--key <key>] [--url <url>] | ollama [--url <url>]])", perr))
+		ui_error(app, fmt.tprintf("%s (usage: login [copilot [--enterprise <domain>] | gemini [--key <key>] [--url <url>] | sierra [--key <key>] [--url <url>] | ollama [--url <url>]])", perr))
 		return false
+	}
+
+	if parsed.provider == .Gemini {
+		key := parsed.api_key
+		if len(key) == 0 {
+			prompt := "Paste your Gemini API key: "
+			entered, rok := read_secret_line(prompt, context.temp_allocator)
+			if !rok {
+				ui_error(app, "Gemini login cancelled")
+				return false
+			}
+			key = entered
+			if len(key) == 0 {
+				ui_error(app, "Gemini login cancelled (empty API key)")
+				return false
+			}
+		}
+		auth, err := gemini_login_api_key(key, parsed.base_url, context.allocator)
+		if len(err) > 0 {
+			ui_error(app, err)
+			return false
+		}
+		app.auth = auth
+		app.preferred_provider = strings.clone("gemini", context.allocator)
+		app.base_url = copilot_base_url(auth, context.allocator)
+		app.models = nil
+		app_preload_models(app)
+		path, _ := copilot_auth_file_path(context.temp_allocator)
+		if interactive {
+			ui_info(app, "logged in to Gemini (%d models available, endpoint: %s, saved to: %s)", len(app.models), app.base_url, path)
+			if len(app.models) > 0 {
+				ui_info(app, "active model: %s (use /models to list or /model <id> to switch)", app.model)
+			}
+		} else {
+			fmt.printf(
+				"Logged in to Gemini (%d models available).\nEndpoint: %s\nSaved credentials to: %s\n",
+				len(app.models),
+				app.base_url,
+				path,
+			)
+		}
+		return true
 	}
 
 	if parsed.provider == .Ollama {
@@ -1170,7 +1234,7 @@ cmd_models :: proc(app: ^App, args: []string) -> int {
 		if (a == "--provider" || a == "-p") && i + 1 < len(args) {
 			p, pok := parse_provider(args[i + 1])
 			if !pok {
-				ui_error(app, fmt.tprintf("invalid --provider %q (copilot|sierra|ollama)", args[i + 1]))
+				ui_error(app, fmt.tprintf("invalid --provider %q (copilot|gemini|sierra|ollama)", args[i + 1]))
 				return 1
 			}
 			app.preferred_provider = strings.clone(provider_name(p), context.allocator)
@@ -1348,7 +1412,7 @@ parse_agent_flags :: proc(app: ^App, args: []string) -> (flags: Agent_Flags, ok:
 			v := args[i + 1]; i += 1
 			p, pok := parse_provider(v)
 			if !pok {
-				ui_error(app, fmt.tprintf("invalid --provider %q (copilot|sierra|ollama)", v))
+				ui_error(app, fmt.tprintf("invalid --provider %q (copilot|gemini|sierra|ollama)", v))
 				return {}, false
 			}
 			app.preferred_provider = strings.clone(provider_name(p), context.allocator)
@@ -1435,7 +1499,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 	case .Help:
 		ui_info(
 			app,
-			"Commands: /model <id>  /think off|low|medium|high  /theme [name]  /models  /provider [copilot|sierra|ollama]  /sessions [query]  /save [id]  /restore [id|#|last]  /fork [turn#] [id]  /rewind [turn#]  /export [file.md|html]  /subagent [opts] <prompt>  /parallel <t1> ;; <t2>  /compact [instructions]  /queue [clear]  /settings  /save-settings  /system-prompt  /login [copilot|sierra|ollama]  /clear  /quit",
+			"Commands: /model <id>  /think off|low|medium|high  /theme [name]  /models  /provider [copilot|gemini|sierra|ollama]  /sessions [query]  /save [id]  /restore [id|#|last]  /fork [turn#] [id]  /rewind [turn#]  /export [file.md|html]  /subagent [opts] <prompt>  /parallel <t1> ;; <t2>  /compact [instructions]  /queue [clear]  /settings  /save-settings  /system-prompt  /login [copilot|gemini|sierra|ollama]  /clear  /quit",
 		)
 	case .Model:
 		if len(fields) > 1 {
@@ -1510,7 +1574,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 		} else {
 			p, pok := parse_provider(fields[1])
 			if !pok {
-				ui_error(app, fmt.tprintf("unknown provider %q (use copilot, sierra, or ollama)", fields[1]))
+				ui_error(app, fmt.tprintf("unknown provider %q (use copilot, gemini, sierra, or ollama)", fields[1]))
 				return false
 			}
 			target_name := provider_name(p)

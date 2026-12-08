@@ -277,14 +277,14 @@ resolve_session_path :: proc(target: string, allocator := context.temp_allocator
 		return strings.clone(items[0].path, allocator), ""
 	}
 
-	// Direct file path if it exists.
-	if os.exists(target) {
-		return strings.clone(target, allocator), ""
-	}
-
 	// Exact ID in sessions directory.
 	if exact, ok := session_file_path(target, context.temp_allocator); ok && os.exists(exact) {
 		return strings.clone(exact, allocator), ""
+	}
+
+	// Direct file path if it exists.
+	if os.is_file(target) {
+		return strings.clone(target, allocator), ""
 	}
 
 	// Numeric 1-based index into session_list, or prefix match on session ID.

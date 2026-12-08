@@ -1199,6 +1199,11 @@ task_footer_begin :: proc(app: ^App) {
 	if !platform_supports_footer() {
 		return
 	}
+	// Zellij discards lines scrolled off the top of a partial-screen DECSTBM region
+	// instead of pushing them to scrollback, which breaks Zellij scroll mode.
+	if os.get_env("ZELLIJ", context.temp_allocator) != "" || os.get_env("ZELLIJ_SESSION_NAME", context.temp_allocator) != "" {
+		return
+	}
 	_ = platform_consume_resize()
 	rows, cols := terminal_size()
 	if rows < 6 || cols < 20 {

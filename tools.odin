@@ -478,7 +478,18 @@ matches_file_pattern :: proc(pattern, rel_path, base_name: string) -> bool {
 
 @(private = "file")
 relative_display_path :: proc(root, fullpath: string, allocator := context.temp_allocator) -> string {
-	rel, err := filepath.rel(root, fullpath, context.temp_allocator)
+	base := root
+	target := fullpath
+	if !filepath.is_abs(base) && filepath.is_abs(target) {
+		if abs_base, aerr := filepath.abs(base, context.temp_allocator); aerr == nil {
+			base = abs_base
+		}
+	} else if filepath.is_abs(base) && !filepath.is_abs(target) {
+		if abs_target, aerr := filepath.abs(target, context.temp_allocator); aerr == nil {
+			target = abs_target
+		}
+	}
+	rel, err := filepath.rel(base, target, context.temp_allocator)
 	if err == nil && len(rel) > 0 && !strings.has_prefix(rel, "..") {
 		return normalize_slashes(rel, allocator)
 	}
@@ -1157,7 +1168,13 @@ tool_list_dir :: proc(args_json: string, allocator: runtime.Allocator) -> (strin
 	truncated := false
 
 	if args.recursive {
-		list_dir_recursive(root, root, 1, args.max_depth, limit, &entries, &truncated)
+		abs_root := root
+		if !filepath.is_abs(abs_root) {
+			if a, aerr := filepath.abs(abs_root, context.temp_allocator); aerr == nil {
+				abs_root = a
+			}
+		}
+		list_dir_recursive(abs_root, root, 1, args.max_depth, limit, &entries, &truncated)
 	} else {
 		infos, err := os.read_all_directory_by_path(root, context.temp_allocator)
 		if err != nil {
@@ -1218,6 +1235,12 @@ tool_find_files :: proc(args_json: string, allocator: runtime.Allocator) -> (str
 	truncated := false
 
 	gi := gitignore_init(root, context.temp_allocator)
+	abs_root := root
+	if !filepath.is_abs(abs_root) {
+		if a, aerr := filepath.abs(abs_root, context.temp_allocator); aerr == nil {
+			abs_root = a
+		}
+	}
 
 	w := os.walker_create(root)
 	defer os.walker_destroy(&w)
@@ -1226,7 +1249,7 @@ tool_find_files :: proc(args_json: string, allocator: runtime.Allocator) -> (str
 		if _, werr := os.walker_error(&w); werr != nil {
 			continue
 		}
-		rel := relative_display_path(root, info.fullpath, context.temp_allocator)
+		rel := relative_display_path(abs_root, info.fullpath, context.temp_allocator)
 		if info.type == .Directory {
 			if is_default_ignored_dir(info.name) || gitignore_is_ignored(&gi, rel, is_dir = true) {
 				os.walker_skip_dir(&w)
@@ -1267,15 +1290,26 @@ tool_find_files :: proc(args_json: string, allocator: runtime.Allocator) -> (str
 @(private = "file")
 grep_format_preview :: proc(line: string) -> string {
 	if len(line) > MAX_GREP_LINE_LENGTH {
-		return fmt.tprintf("%s...", line[:MAX_GREP_LINE_LENGTH])
+		end := MAX_GREP_LINE_LENGTH
+		for end > 0 && (line[end] & 0xC0) == 0x80 {
+			end -= 1
+		}
+		return fmt.tprintf("%s...", line[:end])
 	}
 	return line
 }
 
 @(private = "file")
+Grep_Line :: struct {
+	text:        string,
+	is_match:    bool,
+	owner_match: int, // 1-based match index within the file that owns this output line
+}
+
+@(private = "file")
 Grep_File_Result :: struct {
 	display_path: string,
-	lines:        [dynamic]string,
+	lines:        [dynamic]Grep_Line,
 	capped:       bool,
 	total_hits:   int,
 }
@@ -1305,12 +1339,13 @@ grep_search_file_collect :: proc(
 	}
 
 	res.display_path = display_path
-	res.lines = make([dynamic]string, 0, min(per_file_limit, 16), context.temp_allocator)
+	res.lines = make([dynamic]Grep_Line, 0, min(per_file_limit, 16), context.temp_allocator)
 	text := string(data)
 
 	// Fast path when no surrounding context lines are needed.
 	if context_lines <= 0 {
 		line_no := 0
+		kept_hits := 0
 		for raw_line in strings.split_lines_iterator(&text) {
 			line_no += 1
 			if line_start > 0 && line_no < line_start {
@@ -1339,11 +1374,16 @@ grep_search_file_collect :: proc(
 				if files_only {
 					return res, true
 				}
-				if per_file_limit > 0 && len(res.lines) >= per_file_limit {
+				if per_file_limit > 0 && kept_hits >= per_file_limit {
 					res.capped = true
 					return res, true
 				}
-				append(&res.lines, fmt.tprintf("%d:%s", line_no, grep_format_preview(line)))
+				kept_hits += 1
+				append(&res.lines, Grep_Line{
+					text        = fmt.tprintf("%d:%s", line_no, grep_format_preview(line)),
+					is_match    = true,
+					owner_match = kept_hits,
+				})
 			}
 		}
 		return res, has_match
@@ -1392,35 +1432,48 @@ grep_search_file_collect :: proc(
 		return res, false
 	}
 
-	include_flags := make([]bool, len(lines), context.temp_allocator)
-	kept_hits := 0
+	// Assign each included line to the 1-based match rank that owns it so outer match limits
+	// never chop trailing context of an included match or leak leading context of an omitted one.
+	include_owner := make([]int, len(lines), context.temp_allocator)
+	kept_match_indices := make([dynamic]int, 0, min(res.total_hits, 16), context.temp_allocator)
 	for m, idx in matched_flags {
 		if !m {
 			continue
 		}
-		if per_file_limit > 0 && kept_hits >= per_file_limit {
+		if per_file_limit > 0 && len(kept_match_indices) >= per_file_limit {
 			res.capped = true
 			break
 		}
-		kept_hits += 1
+		append(&kept_match_indices, idx)
+		include_owner[idx] = len(kept_match_indices)
+	}
+	for idx, mi in kept_match_indices {
+		rank := mi + 1
 		lo := max(idx - context_lines, 0)
 		hi := min(idx + context_lines, len(lines) - 1)
 		for k := lo; k <= hi; k += 1 {
-			include_flags[k] = true
+			if include_owner[k] == 0 {
+				include_owner[k] = rank
+			}
 		}
 	}
 
 	prev_emitted := -2
-	for inc, idx in include_flags {
-		if !inc {
+	for owner, idx in include_owner {
+		if owner == 0 {
 			continue
 		}
 		if prev_emitted >= 0 && idx > prev_emitted + 1 {
-			append(&res.lines, "--")
+			append(&res.lines, Grep_Line{text = "--", is_match = false, owner_match = owner})
 		}
-		sep := ":" if matched_flags[idx] else "-"
+		is_m := matched_flags[idx]
+		sep := ":" if is_m else "-"
 		line := strings.trim_suffix(lines[idx], "\r")
-		append(&res.lines, fmt.tprintf("%d%s%s", idx + 1, sep, grep_format_preview(line)))
+		append(&res.lines, Grep_Line{
+			text        = fmt.tprintf("%d%s%s", idx + 1, sep, grep_format_preview(line)),
+			is_match    = is_m,
+			owner_match = owner,
+		})
 		prev_emitted = idx
 	}
 	return res, true
@@ -1437,16 +1490,16 @@ Grep_File_Entry :: struct {
 @(private = "file")
 tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, bool) {
 	args: struct {
-		pattern:       string `json:"pattern"`,
-		path:          string `json:"path"`,
-		glob:          string `json:"glob"`,
-		use_regex:     ^bool  `json:"regex"`,
-		literal:       bool   `json:"literal"`,
-		ignore_case:   bool   `json:"ignore_case"`,
-		context_lines: int    `json:"context"`,
-		files_only:    bool   `json:"files_only"`,
-		skip:          int    `json:"skip"`,
-		limit:         int    `json:"limit"`,
+		pattern:       string      `json:"pattern"`,
+		path:          string      `json:"path"`,
+		glob:          string      `json:"glob"`,
+		use_regex:     Maybe(bool) `json:"regex"`,
+		literal:       bool        `json:"literal"`,
+		ignore_case:   bool        `json:"ignore_case"`,
+		context_lines: int         `json:"context"`,
+		files_only:    bool        `json:"files_only"`,
+		skip:          int         `json:"skip"`,
+		limit:         int         `json:"limit"`,
 	}
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid grep arguments: %v", err, allocator = allocator), true
@@ -1458,10 +1511,10 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 	skip_files := max(args.skip, 0)
 
 	// Default to regex mode unless literal=true or regex=false.
-	explicit_regex := args.use_regex != nil
+	regex_val, explicit_regex := args.use_regex.?
 	use_regex := !args.literal
 	if explicit_regex {
-		use_regex = args.use_regex^
+		use_regex = regex_val
 	}
 
 	re: regex.Regular_Expression
@@ -1508,18 +1561,38 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 
 	for raw_t in targets {
 		root := resolve_tool_path(raw_t, context.temp_allocator)
-		l_start, l_end := 0, 0
 		info, serr := os.stat(root, context.temp_allocator)
 		if serr != nil {
 			clean_raw, specs, _ := split_path_line_selector(raw_t, context.temp_allocator)
-			if len(specs) == 1 && !specs[0].from_tail {
+			if len(specs) > 0 {
 				alt_root := resolve_tool_path(clean_raw, context.temp_allocator)
 				if alt_info, alt_err := os.stat(alt_root, context.temp_allocator); alt_err == nil && alt_info.type != .Directory {
-					root = alt_root
-					info = alt_info
-					serr = nil
-					l_start = specs[0].start
-					l_end = specs[0].end
+					all_valid := true
+					for sp in specs {
+						if sp.from_tail {
+							all_valid = false
+							break
+						}
+					}
+					if all_valid {
+						abs_alt := alt_root
+						if !filepath.is_abs(abs_alt) {
+							if a, aerr := filepath.abs(abs_alt, context.temp_allocator); aerr == nil {
+								abs_alt = a
+							}
+						}
+						base_disp := normalize_slashes(clean_raw if len(clean_raw) > 0 else alt_root, context.temp_allocator)
+						for sp in specs {
+							key := fmt.tprintf("%s:%d-%d", abs_alt, sp.start, sp.end)
+							if seen_paths[key] {
+								continue
+							}
+							seen_paths[key] = true
+							disp := fmt.tprintf("%s:%d-%d", base_disp, sp.start, sp.end) if sp.end > 0 else fmt.tprintf("%s:%d-", base_disp, sp.start)
+							append(&entries, Grep_File_Entry{fullpath = alt_root, display = disp, line_start = sp.start, line_end = sp.end})
+						}
+						continue
+					}
 				}
 			}
 		}
@@ -1527,16 +1600,29 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 			return fmt.aprintf("path not found: %s (%v)", root, serr, allocator = allocator), true
 		}
 		if info.type != .Directory {
-			if seen_paths[root] {
+			abs_file := root
+			if !filepath.is_abs(abs_file) {
+				if a, aerr := filepath.abs(abs_file, context.temp_allocator); aerr == nil {
+					abs_file = a
+				}
+			}
+			key := fmt.tprintf("%s:0-0", abs_file)
+			if seen_paths[key] {
 				continue
 			}
-			seen_paths[root] = true
+			seen_paths[key] = true
 			disp := normalize_slashes(raw_t if len(raw_t) > 0 else root, context.temp_allocator)
-			append(&entries, Grep_File_Entry{fullpath = root, display = disp, line_start = l_start, line_end = l_end})
+			append(&entries, Grep_File_Entry{fullpath = root, display = disp})
 		} else {
 			any_dir = true
 			dir_files := make([dynamic]Grep_File_Entry, 0, 64, context.temp_allocator)
 			gi := gitignore_init(root, context.temp_allocator)
+			abs_root := root
+			if !filepath.is_abs(abs_root) {
+				if a, aerr := filepath.abs(abs_root, context.temp_allocator); aerr == nil {
+					abs_root = a
+				}
+			}
 			w := os.walker_create(root)
 			defer os.walker_destroy(&w)
 
@@ -1545,9 +1631,21 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 				if _, werr := os.walker_error(&w); werr != nil {
 					continue
 				}
-				rel := relative_display_path(root, finfo.fullpath, context.temp_allocator)
+				rel := relative_display_path(abs_root, finfo.fullpath, context.temp_allocator)
 				if finfo.type == .Directory {
 					if is_default_ignored_dir(finfo.name) || gitignore_is_ignored(&gi, rel, is_dir = true) {
+						os.walker_skip_dir(&w)
+						continue
+					}
+					dir_excluded := false
+					for ex in exclusions {
+						ex_clean := strings.trim_right(ex, "/")
+						if len(ex_clean) > 0 && matches_file_pattern(ex_clean, rel, finfo.name) {
+							dir_excluded = true
+							break
+						}
+					}
+					if dir_excluded {
 						os.walker_skip_dir(&w)
 						continue
 					}
@@ -1565,6 +1663,9 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 				}
 				excluded := false
 				for ex in exclusions {
+					if strings.has_suffix(ex, "/") {
+						continue
+					}
 					if matches_file_pattern(ex, rel, finfo.name) {
 						excluded = true
 						break
@@ -1573,10 +1674,11 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 				if excluded {
 					continue
 				}
-				if seen_paths[finfo.fullpath] {
+				key := fmt.tprintf("%s:0-0", finfo.fullpath)
+				if seen_paths[key] {
 					continue
 				}
-				seen_paths[finfo.fullpath] = true
+				seen_paths[key] = true
 				disp := rel
 				if multi_target && len(prefix) > 0 && prefix != "." {
 					disp = fmt.tprintf("%s/%s", prefix, rel)
@@ -1630,6 +1732,9 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 
 	total_files := len(matched_files)
 	win_start := min(skip_files, total_files) if is_multi_scope else 0
+	if is_multi_scope && win_start >= total_files {
+		return fmt.aprintf("Showing 0 of %d matched file(s) (skip=%d exceeds total).", total_files, skip_files, allocator = allocator), false
+	}
 	win_end := min(win_start + file_window, total_files) if is_multi_scope else total_files
 	if args.files_only {
 		win_end = min(win_start + total_match_limit, total_files)
@@ -1658,16 +1763,19 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 			strings.write_byte(&b, '\n')
 		}
 		fmt.sbprintf(&b, "## %s", mf.display_path)
+		allowed_in_file := total_match_limit - emitted
 		for ln in mf.lines {
-			if emitted >= total_match_limit {
+			if ln.owner_match > allowed_in_file {
 				hit_total_limit = true
 				break
 			}
 			strings.write_byte(&b, '\n')
-			strings.write_string(&b, ln)
-			emitted += 1
+			strings.write_string(&b, ln.text)
+			if ln.is_match {
+				emitted += 1
+			}
 		}
-		if mf.capped {
+		if mf.capped && !hit_total_limit {
 			append(&capped_names, mf.display_path)
 		}
 	}

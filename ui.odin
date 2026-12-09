@@ -1,5 +1,6 @@
 package mimir
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -27,6 +28,7 @@ ANSI_DEFAULT_SKY     :: "\x1b[38;5;117m"
 ANSI_DEFAULT_BG_DARK :: "\x1b[48;5;236m"
 ANSI_DEFAULT_BG_CODE :: "\x1b[48;5;237m"
 ANSI_DEFAULT_FG_GRAY :: "\x1b[38;5;250m"
+ANSI_DEFAULT_MUTED   :: "\x1b[2m"
 
 ANSI_CYAN:    string = ANSI_DEFAULT_CYAN
 ANSI_BLUE:    string = ANSI_DEFAULT_BLUE
@@ -40,9 +42,12 @@ ANSI_SKY:     string = ANSI_DEFAULT_SKY
 ANSI_BG_DARK: string = ANSI_DEFAULT_BG_DARK
 ANSI_BG_CODE: string = ANSI_DEFAULT_BG_CODE
 ANSI_FG_GRAY: string = ANSI_DEFAULT_FG_GRAY
+ANSI_MUTED:   string = ANSI_DEFAULT_MUTED
 
 // Blinking block cursor drawn while streaming / waiting for tokens.
 UI_CURSOR_GLYPH :: "▌"
+
+UI_SPINNER_FRAMES :: [?]string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 UI_Phase :: enum {
 	Idle,
@@ -52,27 +57,34 @@ UI_Phase :: enum {
 }
 
 UI_State :: struct {
-	mu:              sync.Mutex,
-	is_tty:          bool,
-	phase:           UI_Phase,
-	cursor_drawn:    bool,
-	cursor_on:       bool,
-	last_blink_ns:   i64,
+	mu:                sync.Mutex,
+	is_tty:            bool,
+	phase:             UI_Phase,
+	cursor_drawn:      bool,
+	cursor_on:         bool,
+	last_blink_ns:     i64,
+	wait_start_tick:   time.Tick,
 	footer_active:     bool,
 	footer_suspended:  bool,
 	footer_rows:       int,
 	footer_cols:       int,
 	footer_last_frame: string,
-	task_running:    bool,
-	task_start_tick: time.Tick,
-	live_tool_shown: bool,
-	md_line_buf:     strings.Builder,
-	md_in_code:      bool,
-	md_code_lang:    string,
+	task_running:      bool,
+	task_start_tick:   time.Tick,
+	active_tool:       string,
+	live_tool_shown:   bool,
+	md_line_buf:       strings.Builder,
+	md_in_code:        bool,
+	md_code_lang:      string,
 }
 
 ui_init :: proc() -> UI_State {
 	is_term := terminal.is_terminal(os.stdout)
+	if is_term {
+		if nc, found := os.lookup_env_alloc("NO_COLOR", context.temp_allocator); found && len(nc) > 0 {
+			is_term = false
+		}
+	}
 	if is_term {
 		is_term = platform_console_init()
 	}
@@ -91,6 +103,37 @@ ui_destroy :: proc(ui: ^UI_State) {
 	if len(ui.footer_last_frame) > 0 {
 		delete(ui.footer_last_frame, context.allocator)
 		ui.footer_last_frame = ""
+	}
+	if len(ui.active_tool) > 0 {
+		delete(ui.active_tool, context.allocator)
+		ui.active_tool = ""
+	}
+}
+
+ui_spinner_frame :: proc(elapsed: time.Duration) -> string {
+	frames := UI_SPINNER_FRAMES
+	idx := 0
+	if elapsed > 0 {
+		idx = int(elapsed / (100 * time.Millisecond)) % len(frames)
+	}
+	return frames[idx]
+}
+
+ui_set_active_tool :: proc(app: ^App, name: string) {
+	if app == nil {
+		return
+	}
+	sync.mutex_lock(&app.ui.mu)
+	defer sync.mutex_unlock(&app.ui.mu)
+	if len(app.ui.active_tool) > 0 {
+		delete(app.ui.active_tool, context.allocator)
+		app.ui.active_tool = ""
+	}
+	if len(name) > 0 {
+		app.ui.active_tool = strings.clone(name, context.allocator)
+	}
+	if app.ui.footer_active {
+		ui_render_task_footer_locked(app, skip_if_unchanged = true)
 	}
 }
 
@@ -117,6 +160,26 @@ ui_draw_cursor :: proc(ui: ^UI_State, visible: bool) {
 	_ = os.flush(os.stdout)
 }
 
+@(private = "file")
+ui_draw_waiting_spinner :: proc(ui: ^UI_State) {
+	if !ui.is_tty {
+		return
+	}
+	elapsed := time.tick_since(ui.wait_start_tick)
+	spin := ui_spinner_frame(elapsed)
+	if elapsed >= time.Second {
+		fmt.printf(
+			"%s%s%s%s %swaiting… %s%s",
+			ANSI_CLR_LN, ANSI_CYAN, spin, ANSI_RESET,
+			ANSI_MUTED, format_elapsed_live(elapsed, context.temp_allocator), ANSI_RESET,
+		)
+	} else {
+		fmt.printf("%s%s%s%s %swaiting…%s", ANSI_CLR_LN, ANSI_CYAN, spin, ANSI_RESET, ANSI_MUTED, ANSI_RESET)
+	}
+	ui.cursor_drawn = false
+	_ = os.flush(os.stdout)
+}
+
 ui_stream_begin :: proc(app: ^App) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
@@ -125,6 +188,7 @@ ui_stream_begin :: proc(app: ^App) {
 	ui.cursor_drawn = false
 	ui.cursor_on = true
 	ui.last_blink_ns = time.now()._nsec
+	ui.wait_start_tick = time.tick_now()
 	strings.builder_reset(&ui.md_line_buf)
 	ui.md_in_code = false
 	if len(ui.md_code_lang) > 0 {
@@ -132,8 +196,7 @@ ui_stream_begin :: proc(app: ^App) {
 		ui.md_code_lang = ""
 	}
 	if ui.is_tty {
-		fmt.printf("%s… %s", ANSI_DIM, ANSI_RESET)
-		ui_draw_cursor(ui, true)
+		ui_draw_waiting_spinner(ui)
 	}
 }
 
@@ -145,6 +208,14 @@ ui_tick_cursor :: proc(app: ^App) {
 		return
 	}
 	now := time.now()._nsec
+	if ui.phase == .Waiting {
+		if now - ui.last_blink_ns < 100 * i64(time.Millisecond) {
+			return
+		}
+		ui.last_blink_ns = now
+		ui_draw_waiting_spinner(ui)
+		return
+	}
 	if now - ui.last_blink_ns < 350 * i64(time.Millisecond) {
 		return
 	}
@@ -166,13 +237,25 @@ ui_stream_thinking :: proc(app: ^App, delta: string) {
 	if ui.phase != .Thinking {
 		ui.phase = .Thinking
 		if ui.is_tty {
-			fmt.printf("%s%s[thinking] ", ANSI_DIM, ANSI_ITALIC)
+			fmt.printf("%s╭─ thinking%s\n%s│ %s", ANSI_MUTED, ANSI_RESET, ANSI_MUTED, ANSI_RESET)
 		} else {
 			fmt.print("[thinking] ")
 		}
 	}
 	if ui.is_tty {
-		fmt.printf("%s%s%s%s", ANSI_DIM, ANSI_ITALIC, delta, ANSI_RESET)
+		rest := delta
+		for len(rest) > 0 {
+			if nl := strings.index_byte(rest, '\n'); nl >= 0 {
+				if nl > 0 {
+					fmt.printf("%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, rest[:nl], ANSI_RESET)
+				}
+				fmt.printf("\n%s│ %s", ANSI_MUTED, ANSI_RESET)
+				rest = rest[nl + 1:]
+			} else {
+				fmt.printf("%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, rest, ANSI_RESET)
+				break
+			}
+		}
 		ui_draw_cursor(ui, true)
 	} else {
 		fmt.print(delta)
@@ -428,7 +511,7 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 				continue
 			}
 		}
-		// Links: [label](url)
+		// Links: [label](url) with OSC 8 clickable terminal hyperlink
 		if line[i] == '[' {
 			if close_br := strings.index_byte(line[i + 1:], ']'); close_br > 0 {
 				after_br := i + 1 + close_br + 1
@@ -436,11 +519,15 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 					if close_par := strings.index_byte(line[after_br + 1:], ')'); close_par > 0 {
 						label := line[i + 1 : i + 1 + close_br]
 						url := line[after_br + 1 : after_br + 1 + close_par]
+						strings.write_string(b, "\x1b]8;;")
+						strings.write_string(b, url)
+						strings.write_string(b, "\x1b\\")
 						strings.write_string(b, ANSI_UNDERLINE)
 						strings.write_string(b, ANSI_SKY)
 						strings.write_string(b, label)
 						strings.write_string(b, ANSI_RESET)
-						strings.write_string(b, ANSI_DIM)
+						strings.write_string(b, "\x1b]8;;\x1b\\")
+						strings.write_string(b, ANSI_MUTED)
 						strings.write_string(b, " (")
 						strings.write_string(b, url)
 						strings.write_string(b, ")")
@@ -464,7 +551,7 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 		// Strikethrough: ~~...~~
 		if i + 1 < n && line[i] == '~' && line[i + 1] == '~' {
 			if close := strings.index(line[i + 2:], "~~"); close > 0 {
-				strings.write_string(b, ANSI_DIM)
+				strings.write_string(b, ANSI_MUTED)
 				strings.write_string(b, ANSI_STRIKE)
 				strings.write_string(b, line[i + 2 : i + 2 + close])
 				strings.write_string(b, ANSI_RESET)
@@ -554,44 +641,53 @@ ui_format_markdown_line :: proc(
 				code_lang^ = ""
 			}
 		}
+		bar_w := clamp(terminal_columns() - indent_len - 4, 24, 60)
 		if in_code^ {
 			lang_label := strings.trim_space(trimmed[3:])
 			if len(lang_label) > 0 {
-				return fmt.aprintf("%s%s─── %s%s%s %s───%s", indent, ANSI_DIM, ANSI_YELLOW, lang_label, ANSI_RESET, ANSI_DIM, ANSI_RESET, allocator = allocator)
+				tail_w := max(bar_w - utf8_rune_count(transmute([]byte)lang_label) - 4, 4)
+				return fmt.aprintf(
+					"%s%s╭─ %s%s%s%s %s%s%s",
+					indent, ANSI_MUTED, ANSI_BOLD, ANSI_YELLOW, lang_label, ANSI_RESET,
+					ANSI_MUTED, strings.repeat("─", tail_w, context.temp_allocator), ANSI_RESET,
+					allocator = allocator,
+				)
 			}
-			return fmt.aprintf("%s%s──────────%s", indent, ANSI_DIM, ANSI_RESET, allocator = allocator)
+			return fmt.aprintf("%s%s╭%s%s", indent, ANSI_MUTED, strings.repeat("─", bar_w, context.temp_allocator), ANSI_RESET, allocator = allocator)
 		}
-		return fmt.aprintf("%s%s──────────%s", indent, ANSI_DIM, ANSI_RESET, allocator = allocator)
+		return fmt.aprintf("%s%s╰%s%s", indent, ANSI_MUTED, strings.repeat("─", bar_w, context.temp_allocator), ANSI_RESET, allocator = allocator)
 	}
 	if in_code^ {
 		b := strings.builder_make(allocator)
 		lang := code_lang^ if code_lang != nil else ""
+		strings.write_string(&b, ANSI_MUTED)
+		strings.write_string(&b, "│ ")
+		strings.write_string(&b, ANSI_RESET)
 		ui_highlight_code_line(line, lang, &b)
 		return strings.to_string(b)
 	}
 	// Horizontal rules: --- / *** / ___
 	if is_markdown_hr(trimmed) {
-		return fmt.aprintf("%s%s────────────────────────────────────%s", indent, ANSI_DIM, ANSI_RESET, allocator = allocator)
+		hr_w := clamp(terminal_columns() - indent_len - 4, 20, 64)
+		return fmt.aprintf("%s%s%s%s", indent, ANSI_MUTED, strings.repeat("─", hr_w, context.temp_allocator), ANSI_RESET, allocator = allocator)
 	}
-	// ATX headings: # .. ###### with tiered colors
+	// ATX headings: # .. ###### with tiered colors and accent bars
 	if len(trimmed) > 1 && trimmed[0] == '#' {
 		hashes := 0
 		for hashes < len(trimmed) && hashes < 6 && trimmed[hashes] == '#' {
 			hashes += 1
 		}
 		if hashes < len(trimmed) && trimmed[hashes] == ' ' {
-			h_col := ANSI_CYAN
 			switch hashes {
 			case 1:
-				h_col = ANSI_MAGENTA
+				return fmt.aprintf("%s%s▍ %s%s%s", ANSI_BOLD, ANSI_MAGENTA, ANSI_UNDERLINE, line, ANSI_RESET, allocator = allocator)
 			case 2:
-				h_col = ANSI_CYAN
+				return fmt.aprintf("%s%s▍ %s%s", ANSI_BOLD, ANSI_CYAN, line, ANSI_RESET, allocator = allocator)
 			case 3:
-				h_col = ANSI_YELLOW
+				return fmt.aprintf("%s%s%s%s", ANSI_BOLD, ANSI_YELLOW, line, ANSI_RESET, allocator = allocator)
 			case:
-				h_col = ANSI_GREEN
+				return fmt.aprintf("%s%s%s%s", ANSI_BOLD, ANSI_GREEN, line, ANSI_RESET, allocator = allocator)
 			}
-			return fmt.aprintf("%s%s%s%s", ANSI_BOLD, h_col, line, ANSI_RESET, allocator = allocator)
 		}
 	}
 	// Blockquotes: > ...
@@ -613,14 +709,37 @@ ui_format_markdown_line :: proc(
 	// Markdown tables
 	if strings.has_prefix(trimmed, "|") && strings.has_suffix(strings.trim_right(trimmed, " \t"), "|") {
 		if is_markdown_table_sep(trimmed) {
-			return fmt.aprintf("%s%s%s%s", indent, ANSI_DIM, trimmed, ANSI_RESET, allocator = allocator)
+			b := strings.builder_make(allocator)
+			strings.write_string(&b, indent)
+			strings.write_string(&b, ANSI_MUTED)
+			clean_sep := strings.trim_right(trimmed, " \t")
+			for i := 0; i < len(clean_sep); i += 1 {
+				switch clean_sep[i] {
+				case '|':
+					if i == 0 {
+						strings.write_string(&b, "├")
+					} else if i == len(clean_sep) - 1 {
+						strings.write_string(&b, "┤")
+					} else {
+						strings.write_string(&b, "┼")
+					}
+				case '-':
+					strings.write_string(&b, "─")
+				case ':':
+					strings.write_string(&b, "─")
+				case:
+					strings.write_byte(&b, clean_sep[i])
+				}
+			}
+			strings.write_string(&b, ANSI_RESET)
+			return strings.to_string(b)
 		}
 		b := strings.builder_make(allocator)
 		strings.write_string(&b, indent)
 		parts := strings.split(trimmed, "|", context.temp_allocator)
 		for part, pi in parts {
 			if pi > 0 {
-				strings.write_string(&b, ANSI_DIM)
+				strings.write_string(&b, ANSI_MUTED)
 				strings.write_string(&b, "│")
 				strings.write_string(&b, ANSI_RESET)
 			}
@@ -697,7 +816,11 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 		ui_erase_cursor(ui)
 	}
 	if ui.phase == .Thinking {
-		fmt.println()
+		if ui.is_tty {
+			fmt.printf("\n%s╰─%s\n", ANSI_MUTED, ANSI_RESET)
+		} else {
+			fmt.println()
+		}
 	}
 	ui.phase = .Text
 	if !ui.is_tty {
@@ -749,7 +872,13 @@ ui_stream_end :: proc(app: ^App) {
 			formatted := ui_format_markdown_line(full_line, &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
 			fmt.printf("%s\n", formatted)
 			strings.builder_reset(&ui.md_line_buf)
-		} else if ui.phase == .Thinking || ui.phase == .Text {
+		} else if ui.phase == .Thinking {
+			if ui.is_tty {
+				fmt.printf("\n%s╰─%s\n", ANSI_MUTED, ANSI_RESET)
+			} else {
+				fmt.println()
+			}
+		} else if ui.phase == .Text {
 			fmt.println()
 		}
 	}
@@ -762,15 +891,153 @@ ui_stream_end :: proc(app: ^App) {
 	_ = os.flush(os.stdout)
 }
 
+@(private = "file")
+json_obj_str :: proc(obj: json.Object, key: string) -> (val: string, ok: bool) {
+	v, found := obj[key]
+	if !found {
+		return "", false
+	}
+	s, is_s := v.(json.String)
+	return s, is_s && len(s) > 0
+}
+
+@(private = "file")
+json_obj_int :: proc(obj: json.Object, key: string) -> (val: i64, ok: bool) {
+	v, found := obj[key]
+	if !found {
+		return 0, false
+	}
+	#partial switch n in v {
+	case json.Integer:
+		return n, true
+	case json.Float:
+		return i64(n), true
+	}
+	return 0, false
+}
+
+@(private = "file")
+json_obj_bool :: proc(obj: json.Object, key: string) -> bool {
+	v, found := obj[key]
+	if !found {
+		return false
+	}
+	b, is_b := v.(json.Boolean)
+	return is_b && b
+}
+
+// Extracts a concise, human-readable summary of a tool call's JSON arguments.
+ui_format_tool_summary :: proc(name: string, args_json: string, allocator := context.temp_allocator) -> string {
+	trimmed := strings.trim_space(args_json)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	summary := ""
+	if parsed, err := json.parse(transmute([]byte)trimmed, allocator = context.temp_allocator); err == .None {
+		if obj, is_obj := parsed.(json.Object); is_obj {
+			switch name {
+			case "read":
+				if p, ok := json_obj_str(obj, "path"); ok {
+					off, has_off := json_obj_int(obj, "offset")
+					lim, has_lim := json_obj_int(obj, "limit")
+					if has_off && has_lim {
+						summary = fmt.tprintf("%s:%d+%d", p, off, lim)
+					} else if has_off {
+						summary = fmt.tprintf("%s:%d-", p, off)
+					} else {
+						summary = p
+					}
+				}
+			case "write", "edit":
+				if p, ok := json_obj_str(obj, "path"); ok {
+					summary = p
+				}
+			case "list_dir":
+				p, ok := json_obj_str(obj, "path")
+				summary = p if ok else "."
+			case "find_files":
+				pat, has_pat := json_obj_str(obj, "pattern")
+				p, has_p := json_obj_str(obj, "path")
+				if has_pat && has_p {
+					summary = fmt.tprintf("%s  in %s", pat, p)
+				} else if has_pat {
+					summary = pat
+				} else if has_p {
+					summary = p
+				}
+			case "grep":
+				pat, has_pat := json_obj_str(obj, "pattern")
+				p, has_p := json_obj_str(obj, "path")
+				gl, has_gl := json_obj_str(obj, "glob")
+				if has_pat {
+					b := strings.builder_make(context.temp_allocator)
+					fmt.sbprintf(&b, "%q", pat)
+					if has_p {
+						fmt.sbprintf(&b, "  in %s", p)
+					}
+					if has_gl {
+						fmt.sbprintf(&b, "  (%s)", gl)
+					}
+					summary = strings.to_string(b)
+				}
+			case "bash":
+				if cmd, ok := json_obj_str(obj, "command"); ok {
+					if cwd, has_cwd := json_obj_str(obj, "cwd"); has_cwd {
+						summary = fmt.tprintf("%s  (in %s)", cmd, cwd)
+					} else {
+						summary = cmd
+					}
+				}
+			case "subagent":
+				mode, has_mode := json_obj_str(obj, "mode")
+				if !has_mode {
+					mode = "explore"
+				}
+				label, has_label := json_obj_str(obj, "label")
+				prompt, _ := json_obj_str(obj, "prompt")
+				wt := " +worktree" if json_obj_bool(obj, "worktree") else ""
+				desc := label if has_label else prompt
+				summary = fmt.tprintf("[%s%s] %s", mode, wt, desc)
+			case "subagents":
+				if tasks_v, ok := obj["tasks"]; ok {
+					if arr, is_arr := tasks_v.(json.Array); is_arr {
+						summary = fmt.tprintf("%d parallel task(s)", len(arr))
+					}
+				}
+			}
+		}
+	}
+	if len(summary) == 0 {
+		summary = trimmed
+	}
+	clean := ui_single_line_preview(summary, context.temp_allocator)
+	max_len :: 110
+	if utf8_rune_count(transmute([]byte)clean) > max_len {
+		b := strings.builder_make(allocator)
+		cnt := 0
+		for r in clean {
+			if cnt >= max_len {
+				strings.write_rune(&b, '…')
+				break
+			}
+			strings.write_rune(&b, r)
+			cnt += 1
+		}
+		return strings.to_string(b)
+	}
+	return strings.clone(clean, allocator)
+}
+
 ui_tool_call :: proc(app: ^App, call: Tool_Call) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
-	preview := call.arguments
-	if len(preview) > 120 {
-		preview = fmt.tprintf("%s…", preview[:120])
-	}
+	preview := ui_format_tool_summary(call.name, call.arguments, context.temp_allocator)
 	if app.ui.is_tty {
-		fmt.printf("%s%s⚙ %s%s %s%s%s\n", ANSI_YELLOW, ANSI_BOLD, call.name, ANSI_RESET, ANSI_DIM, preview, ANSI_RESET)
+		if len(preview) > 0 {
+			fmt.printf("%s┌%s %s%s▸ %s%s  %s%s%s\n", ANSI_MUTED, ANSI_RESET, ANSI_YELLOW, ANSI_BOLD, call.name, ANSI_RESET, ANSI_FG_GRAY, preview, ANSI_RESET)
+		} else {
+			fmt.printf("%s┌%s %s%s▸ %s%s\n", ANSI_MUTED, ANSI_RESET, ANSI_YELLOW, ANSI_BOLD, call.name, ANSI_RESET)
+		}
 	} else {
 		fmt.printf("[tool] %s %s\n", call.name, preview)
 	}
@@ -797,7 +1064,7 @@ ui_tool_live_update :: proc(app: ^App, output_so_far: string) {
 	if len(preview) > max_len {
 		preview = fmt.tprintf("%s…", preview[:max_len])
 	}
-	fmt.printf("%s  %s⋯ %s%s", ANSI_CLR_LN, ANSI_DIM, preview, ANSI_RESET)
+	fmt.printf("%s%s│%s %s⋯ %s%s", ANSI_CLR_LN, ANSI_MUTED, ANSI_RESET, ANSI_MUTED, preview, ANSI_RESET)
 	app.ui.live_tool_shown = true
 	_ = os.flush(os.stdout)
 }
@@ -854,14 +1121,14 @@ ui_subagent_event :: proc(app: ^App, label: string, status: string, is_error := 
 			app.ui.live_tool_shown = false
 		}
 		col := ANSI_RED if is_error else ANSI_MAGENTA
-		fmt.printf("  %s↳ [%s]%s %s%s%s\n", col, clean_label, ANSI_RESET, ANSI_DIM, clean_status, ANSI_RESET)
+		fmt.printf("%s│%s %s↳ [%s]%s %s%s%s\n", ANSI_MUTED, ANSI_RESET, col, clean_label, ANSI_RESET, ANSI_MUTED, clean_status, ANSI_RESET)
 	} else {
 		fmt.printf("  [subagent:%s] %s\n", clean_label, clean_status)
 	}
 	_ = os.flush(os.stdout)
 }
 
-ui_tool_result :: proc(app: ^App, name, output: string, is_error: bool) {
+ui_tool_result :: proc(app: ^App, name, output: string, is_error: bool, elapsed: time.Duration = 0) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	if app.ui.is_tty && app.ui.live_tool_shown {
@@ -872,34 +1139,59 @@ ui_tool_result :: proc(app: ^App, name, output: string, is_error: bool) {
 	if nl := strings.index_byte(output, '\n'); nl >= 0 {
 		first_line = output[:nl]
 	}
-	if len(first_line) > 100 {
-		first_line = fmt.tprintf("%s…", first_line[:100])
+	if len(first_line) > 96 {
+		first_line = fmt.tprintf("%s…", first_line[:96])
 	}
 	line_count := strings.count(output, "\n") + 1
 	if app.ui.is_tty {
 		color := ANSI_RED if is_error else ANSI_GREEN
 		icon := "✗" if is_error else "✓"
-		fmt.printf("  %s%s %s%s %s(%d lines: %s)%s\n", color, icon, name, ANSI_RESET, ANSI_DIM, line_count, first_line, ANSI_RESET)
-		if name == "edit" && !is_error && strings.contains(output, "\n@@ ") {
+		dur_part := fmt.tprintf(" · %s", format_duration_short(elapsed, context.temp_allocator)) if elapsed > 0 else ""
+
+		has_edit_diff := name == "edit" && !is_error && strings.contains(output, "\n@@ ")
+		if has_edit_diff {
 			diff_lines := strings.split_lines(output, context.temp_allocator)
+			added, removed := 0, 0
+			for dl, idx in diff_lines {
+				if idx == 0 {
+					continue
+				}
+				if strings.has_prefix(dl, "+") && !strings.has_prefix(dl, "+++") {
+					added += 1
+				} else if strings.has_prefix(dl, "-") && !strings.has_prefix(dl, "---") {
+					removed += 1
+				}
+			}
+			fmt.printf(
+				"%s└%s %s%s %s%s %s+%d%s %s-%d%s %s(%s%s)%s\n",
+				ANSI_MUTED, ANSI_RESET, color, icon, name, ANSI_RESET,
+				ANSI_GREEN, added, ANSI_RESET, ANSI_RED, removed, ANSI_RESET,
+				ANSI_MUTED, first_line, dur_part, ANSI_RESET,
+			)
 			for dl, idx in diff_lines {
 				if idx == 0 {
 					continue
 				}
 				if idx > 16 {
-					fmt.printf("    %s… (%d more diff lines)%s\n", ANSI_DIM, len(diff_lines) - idx, ANSI_RESET)
+					fmt.printf("  %s│ … (%d more diff lines)%s\n", ANSI_MUTED, len(diff_lines) - idx, ANSI_RESET)
 					break
 				}
 				if strings.has_prefix(dl, "@@") {
-					fmt.printf("    %s%s%s\n", ANSI_CYAN, dl, ANSI_RESET)
+					fmt.printf("  %s│%s %s%s%s\n", ANSI_MUTED, ANSI_RESET, ANSI_CYAN, dl, ANSI_RESET)
 				} else if strings.has_prefix(dl, "+") {
-					fmt.printf("    %s%s%s\n", ANSI_GREEN, dl, ANSI_RESET)
+					fmt.printf("  %s│%s %s%s%s\n", ANSI_GREEN, ANSI_RESET, ANSI_GREEN, dl, ANSI_RESET)
 				} else if strings.has_prefix(dl, "-") {
-					fmt.printf("    %s%s%s\n", ANSI_RED, dl, ANSI_RESET)
+					fmt.printf("  %s│%s %s%s%s\n", ANSI_RED, ANSI_RESET, ANSI_RED, dl, ANSI_RESET)
 				} else {
-					fmt.printf("    %s%s%s\n", ANSI_DIM, dl, ANSI_RESET)
+					fmt.printf("  %s│ %s%s\n", ANSI_MUTED, dl, ANSI_RESET)
 				}
 			}
+		} else {
+			fmt.printf(
+				"%s└%s %s%s %s%s %s(%d lines%s: %s)%s\n",
+				ANSI_MUTED, ANSI_RESET, color, icon, name, ANSI_RESET,
+				ANSI_MUTED, line_count, dur_part, first_line, ANSI_RESET,
+			)
 		}
 	} else {
 		status := "err" if is_error else "ok"
@@ -980,47 +1272,59 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	cursor := clamp(app.task_capture.cursor, 0, len(draft))
 	sync.mutex_unlock(&app.queue_mu)
 
-	// Row H-1: queue header / separator bar
-	elapsed_str := ""
-	if ui.task_running {
-		elapsed_str = format_elapsed_live(time.tick_since(ui.task_start_tick), context.temp_allocator)
+	// Row H-1: queue header / separator bar with animated Braille spinner & current activity
+	elapsed := time.tick_since(ui.task_start_tick) if ui.task_running else time.Duration(0)
+	elapsed_str := format_elapsed_live(elapsed, context.temp_allocator) if ui.task_running else ""
+	spin := ui_spinner_frame(elapsed) if ui.task_running else "·"
+	activity := "working"
+	if len(ui.active_tool) > 0 {
+		activity = fmt.tprintf("running %s", ui.active_tool)
+	} else {
+		#partial switch ui.phase {
+		case .Thinking:
+			activity = "thinking"
+		case .Text:
+			activity = "responding"
+		}
 	}
-	header_text: string
+
+	header_rest: string
 	if qcount > 0 {
 		preview := ui_single_line_preview(next_q, context.temp_allocator)
-		max_prev := max(cols - 48, 12)
+		max_prev := max(cols - 56, 10)
 		if len(preview) > max_prev {
 			preview = fmt.tprintf("%s…", preview[:max_prev])
 		}
 		if len(elapsed_str) > 0 {
-			header_text = fmt.tprintf(" %s │ queued (%d) │ next: %s │ Enter=queue Esc/↑=edit ", elapsed_str, qcount, preview)
+			header_rest = fmt.tprintf(" %s · %s │ queued (%d) │ next: %s │ Enter=queue Esc/↑=edit ", activity, elapsed_str, qcount, preview)
 		} else {
-			header_text = fmt.tprintf(" queued (%d) │ next: %s │ Enter=queue Esc/↑=edit ", qcount, preview)
+			header_rest = fmt.tprintf(" %s │ queued (%d) │ next: %s │ Enter=queue Esc/↑=edit ", activity, qcount, preview)
 		}
 	} else {
 		if len(elapsed_str) > 0 {
-			header_text = fmt.tprintf(" working… %s │ type below & press Enter to steer/queue (Ctrl-C cancels) ", elapsed_str)
+			header_rest = fmt.tprintf(" %s · %s │ type below & Enter to steer/queue (Ctrl-C cancels) ", activity, elapsed_str)
 		} else {
-			header_text = " working… type below & press Enter to steer/queue (Ctrl-C cancels) "
+			header_rest = fmt.tprintf(" %s │ type below & Enter to steer/queue (Ctrl-C cancels) ", activity)
 		}
 	}
-	header_cells := utf8_rune_count(transmute([]byte)header_text)
-	if header_cells > cols && cols > 4 {
+	// Prefix is " <spin>" = 2 cells; truncate header_rest cleanly to fit remaining columns.
+	avail_hdr := max(cols - 2, 4)
+	if utf8_rune_count(transmute([]byte)header_rest) > avail_hdr {
 		b := strings.builder_make(context.temp_allocator)
 		cnt := 0
-		for r in header_text {
-			if cnt + 1 >= cols {
+		for r in header_rest {
+			if cnt + 1 >= avail_hdr {
 				strings.write_rune(&b, '…')
 				break
 			}
 			strings.write_rune(&b, r)
 			cnt += 1
 		}
-		header_text = strings.to_string(b)
+		header_rest = strings.to_string(b)
 	}
 
-	// Row H: live input prompt "> " + scrollable window around cursor so long drafts never wrap footer
-	prefix :: "queue> "
+	// Row H: live input prompt "queue❯ " + scrollable window around cursor so long drafts never wrap footer
+	prefix :: "queue❯ "
 	prefix_len :: 7
 	avail := max(cols - prefix_len - 1, 4)
 
@@ -1056,7 +1360,7 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	body := strings.builder_make(context.temp_allocator)
 	// Use \x1b[K while ANSI_BG_DARK is active so the background fills to the right margin
 	// without writing a character into the last column (which can wrap on narrow/resize races).
-	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s\x1b[K%s", rows - 1, ANSI_BG_DARK, ANSI_FG_GRAY, header_text, ANSI_RESET)
+	fmt.sbprintf(&body, "\x1b[%d;1H%s %s%s%s%s\x1b[K%s", rows - 1, ANSI_BG_DARK, ANSI_CYAN, spin, ANSI_FG_GRAY, header_rest, ANSI_RESET)
 	fmt.sbprintf(&body, "\x1b[%d;1H%s%s%s%s", rows, ANSI_CYAN, ANSI_BOLD, prefix, ANSI_RESET)
 	if len(visible_draft) == 0 {
 		placeholder := "(type to queue…)"
@@ -1072,7 +1376,7 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 			}
 			placeholder = strings.to_string(pb)
 		}
-		fmt.sbprintf(&body, "%s%s%s%s", ANSI_DIM, ANSI_ITALIC, placeholder, ANSI_RESET)
+		fmt.sbprintf(&body, "%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, placeholder, ANSI_RESET)
 	} else {
 		// Split visible_draft at cursor_in_win rune to highlight cursor position in bulk slices.
 		caret_byte := -1
@@ -1154,7 +1458,7 @@ ui_queue_notice :: proc(app: ^App, msg: string, queue_len: int) {
 	if len(preview) > 60 {
 		preview = fmt.tprintf("%s…", preview[:60])
 	}
-	fmt.printf("  %s[queued #%d]%s %s%s%s\n", ANSI_CYAN, queue_len, ANSI_RESET, ANSI_DIM, preview, ANSI_RESET)
+	fmt.printf("  %s[queued #%d]%s %s%s%s\n", ANSI_CYAN, queue_len, ANSI_RESET, ANSI_MUTED, preview, ANSI_RESET)
 	_ = os.flush(os.stdout)
 }
 
@@ -1201,6 +1505,104 @@ format_elapsed_live :: proc(d: time.Duration, allocator := context.temp_allocato
 	return format_duration_short(d, allocator)
 }
 
+// Render an 8-cell context usage gauge with semantic green/yellow/red threshold coloring.
+ui_format_context_bar :: proc(pct: f64, width := 8, allocator := context.temp_allocator) -> (bar: string, color: string) {
+	clamped := clamp(pct, 0.0, 100.0)
+	w := max(width, 1)
+	filled := int((clamped * f64(w) + 50.0) / 100.0)
+	if clamped > 0.0 && filled == 0 {
+		filled = 1
+	}
+	filled = clamp(filled, 0, w)
+
+	b := strings.builder_make(allocator)
+	for _ in 0 ..< filled {
+		strings.write_string(&b, "▰")
+	}
+	for _ in filled ..< w {
+		strings.write_string(&b, "▱")
+	}
+	if clamped >= 85.0 {
+		color = ANSI_RED
+	} else if clamped >= 60.0 {
+		color = ANSI_YELLOW
+	} else {
+		color = ANSI_GREEN
+	}
+	return strings.to_string(b), color
+}
+
+@(private = "file")
+ui_shorten_path :: proc(path: string, allocator := context.temp_allocator) -> string {
+	if len(path) == 0 {
+		return ""
+	}
+	norm, _ := strings.replace_all(path, "\\", "/", context.temp_allocator)
+	if home, herr := os.user_home_dir(context.temp_allocator); herr == nil && len(home) > 0 {
+		norm_home, _ := strings.replace_all(home, "\\", "/", context.temp_allocator)
+		norm_home = strings.trim_right(norm_home, "/")
+		if len(norm_home) > 0 {
+			if norm == norm_home {
+				return strings.clone("~", allocator)
+			}
+			if strings.has_prefix(norm, norm_home) && len(norm) > len(norm_home) && norm[len(norm_home)] == '/' {
+				return fmt.aprintf("~%s", norm[len(norm_home):], allocator = allocator)
+			}
+		}
+	}
+	return strings.clone(norm, allocator)
+}
+
+@(private = "file")
+Status_Seg :: struct {
+	text:  string,
+	style: string,
+	bold:  bool,
+}
+
+@(private = "file")
+write_status_segs :: proc(out: ^strings.Builder, segs: []Status_Seg, max_cells: int) -> int {
+	written := 0
+	for seg in segs {
+		if len(seg.text) == 0 {
+			continue
+		}
+		if written >= max_cells {
+			break
+		}
+		if seg.bold {
+			strings.write_string(out, ANSI_BOLD)
+		}
+		if len(seg.style) > 0 {
+			strings.write_string(out, seg.style)
+		} else {
+			strings.write_string(out, ANSI_FG_GRAY)
+		}
+		seg_cells := utf8_rune_count(transmute([]byte)seg.text)
+		if written + seg_cells <= max_cells {
+			strings.write_string(out, seg.text)
+			written += seg_cells
+		} else {
+			rem := max_cells - written
+			cnt := 0
+			for r in seg.text {
+				if cnt + 1 >= rem {
+					strings.write_rune(out, '…')
+					cnt += 1
+					break
+				}
+				strings.write_rune(out, r)
+				cnt += 1
+			}
+			written += cnt
+		}
+		if seg.bold {
+			strings.write_string(out, "\x1b[22m")
+		}
+	}
+	return written
+}
+
 ui_status_bar :: proc(app: ^App) {
 	if !app.ui.is_tty {
 		return
@@ -1208,93 +1610,287 @@ ui_status_bar :: proc(app: ^App) {
 	think := app.thinking_level if len(app.thinking_level) > 0 else "off"
 	ctx_used := app.stats.context_tokens
 	ctx_max := copilot_model_max_context(app)
+	prov_tag := provider_name(auth_provider(app.auth)) if auth_has_credentials(app.auth) else (app.preferred_provider if len(app.preferred_provider) > 0 else "copilot")
 
-	ctx_str: string
+	left := make([dynamic]Status_Seg, 0, 12, context.temp_allocator)
+	append(&left, Status_Seg{text = " ", style = ANSI_FG_GRAY})
+	append(&left, Status_Seg{text = fmt.tprintf("%s:", prov_tag), style = ANSI_MUTED})
+	append(&left, Status_Seg{text = app.model, style = ANSI_CYAN, bold = true})
+	append(&left, Status_Seg{text = " │ ", style = ANSI_MUTED})
+	if think != "off" {
+		append(&left, Status_Seg{text = fmt.tprintf("think:%s", think), style = ANSI_PURPLE})
+	} else {
+		append(&left, Status_Seg{text = "think:off", style = ANSI_MUTED})
+	}
+	append(&left, Status_Seg{text = " │ ", style = ANSI_MUTED})
 	if ctx_max > 0 {
 		pct := f64(ctx_used) * 100.0 / f64(ctx_max)
-		ctx_str = fmt.tprintf(
-			"ctx %s/%s (%.1f%%)",
-			format_tokens_short(ctx_used, context.temp_allocator),
-			format_tokens_short(ctx_max, context.temp_allocator),
-			pct,
-		)
+		bar, bar_col := ui_format_context_bar(pct, 8, context.temp_allocator)
+		append(&left, Status_Seg{text = bar, style = bar_col})
+		append(&left, Status_Seg{
+			text  = fmt.tprintf(" %s/%s (%.0f%%)", format_tokens_short(ctx_used, context.temp_allocator), format_tokens_short(ctx_max, context.temp_allocator), pct),
+			style = ANSI_FG_GRAY,
+		})
 	} else {
-		ctx_str = fmt.tprintf("ctx %s", format_tokens_short(ctx_used, context.temp_allocator))
+		append(&left, Status_Seg{
+			text  = fmt.tprintf("ctx %s", format_tokens_short(ctx_used, context.temp_allocator)),
+			style = ANSI_FG_GRAY,
+		})
 	}
 
-	cost_str := fmt.tprintf("$%.4f", app.stats.total_cost_usd)
-	time_part := ""
+	right := make([dynamic]Status_Seg, 0, 10, context.temp_allocator)
+	append(&right, Status_Seg{text = fmt.tprintf("$%.4f", app.stats.total_cost_usd), style = ANSI_FG_GRAY})
+	append(&right, Status_Seg{text = " │ ", style = ANSI_MUTED})
+	append(&right, Status_Seg{text = fmt.tprintf("turns:%d", len(app.turns)), style = ANSI_FG_GRAY})
 	if app.stats.last_response_duration > 0 {
-		time_part = fmt.tprintf(" │ %s", format_duration_short(app.stats.last_response_duration, context.temp_allocator))
+		append(&right, Status_Seg{text = " │ ", style = ANSI_MUTED})
+		append(&right, Status_Seg{text = format_duration_short(app.stats.last_response_duration, context.temp_allocator), style = ANSI_SKY})
 	}
-	queue_part := ""
 	qcount := app_queued_count(app)
 	if qcount > 0 {
-		queue_part = fmt.tprintf(" │ queued:%d", qcount)
+		append(&right, Status_Seg{text = " │ ", style = ANSI_MUTED})
+		append(&right, Status_Seg{text = fmt.tprintf("queued:%d", qcount), style = ANSI_YELLOW, bold = true})
 	}
-	sess_part := ""
 	if len(app.session_id) > 0 {
 		sid := app.session_id
 		if len(sid) > 15 {
 			sid = sid[:15]
 		}
-		sess_part = fmt.tprintf(" │ sess:%s", sid)
+		append(&right, Status_Seg{text = " │ ", style = ANSI_MUTED})
+		append(&right, Status_Seg{text = fmt.tprintf("sess:%s", sid), style = ANSI_MUTED})
+	}
+	append(&right, Status_Seg{text = " ", style = ANSI_FG_GRAY})
+
+	left_cells := 0
+	for s in left {
+		left_cells += utf8_rune_count(transmute([]byte)s.text)
+	}
+	right_cells := 0
+	for s in right {
+		right_cells += utf8_rune_count(transmute([]byte)s.text)
 	}
 
-	prov_tag := provider_name(auth_provider(app.auth)) if auth_has_credentials(app.auth) else (app.preferred_provider if len(app.preferred_provider) > 0 else "copilot")
-	raw_text := fmt.tprintf(
-		" %s:%s │ think:%s │ %s │ %s │ turns:%d%s%s%s ",
-		prov_tag,
-		app.model,
-		think,
-		ctx_str,
-		cost_str,
-		len(app.turns),
-		time_part,
-		queue_part,
-		sess_part,
-	)
-
-	cols := terminal_columns()
-	// Count visual cells (UTF-8 rune count for single-width chars like │).
-	text_cells := utf8_rune_count(transmute([]byte)raw_text)
-	if text_cells > cols && cols > 4 {
-		// Truncate gracefully on rune boundary if terminal is narrow.
-		b := strings.builder_make(context.temp_allocator)
-		count := 0
-		for r in raw_text {
-			if count + 1 >= cols {
-				strings.write_rune(&b, '…')
-				break
-			}
-			strings.write_rune(&b, r)
-			count += 1
+	cols := max(terminal_columns(), 10)
+	out := strings.builder_make(context.temp_allocator)
+	strings.write_byte(&out, '\n')
+	strings.write_string(&out, ANSI_BG_DARK)
+	if left_cells + right_cells + 2 <= cols {
+		_ = write_status_segs(&out, left[:], cols)
+		gap := cols - left_cells - right_cells
+		for _ in 0 ..< gap {
+			strings.write_byte(&out, ' ')
 		}
-		raw_text = strings.to_string(b)
-		text_cells = count + 1
+		_ = write_status_segs(&out, right[:], cols)
+	} else {
+		// Narrow terminal: flow left + separator + right and truncate gracefully.
+		combined := make([dynamic]Status_Seg, 0, len(left) + len(right) + 1, context.temp_allocator)
+		append(&combined, ..left[:])
+		append(&combined, Status_Seg{text = " │ ", style = ANSI_MUTED})
+		append(&combined, ..right[:])
+		used := write_status_segs(&out, combined[:], cols)
+		for _ in used ..< cols {
+			strings.write_byte(&out, ' ')
+		}
 	}
-
-	pad := max(cols - text_cells, 0)
-	padding := strings.repeat(" ", pad, context.temp_allocator)
-	fmt.printf("\n%s%s%s%s%s\n", ANSI_BG_DARK, ANSI_FG_GRAY, raw_text, padding, ANSI_RESET)
+	strings.write_string(&out, ANSI_RESET)
+	strings.write_byte(&out, '\n')
+	fmt.print(strings.to_string(out))
 	_ = os.flush(os.stdout)
 }
 
+ui_divider :: proc(width: int, is_tty: bool) {
+	w := max(width, 4)
+	if is_tty {
+		fmt.printf("%s%s%s\n", ANSI_MUTED, strings.repeat("─", w, context.temp_allocator), ANSI_RESET)
+	} else {
+		fmt.println(strings.repeat("-", w, context.temp_allocator))
+	}
+}
+
 ui_banner :: proc(app: ^App) {
-	if app.ui.is_tty {
-		think := app.thinking_level if len(app.thinking_level) > 0 else "off"
-		prov := provider_name(auth_provider(app.auth)) if auth_has_credentials(app.auth) else (app.preferred_provider if len(app.preferred_provider) > 0 else "copilot")
+	if !app.ui.is_tty {
+		return
+	}
+	think := app.thinking_level if len(app.thinking_level) > 0 else "off"
+	prov := provider_name(auth_provider(app.auth)) if auth_has_credentials(app.auth) else (app.preferred_provider if len(app.preferred_provider) > 0 else "copilot")
+	theme := app.theme if len(app.theme) > 0 else "default"
+	short_cwd := ui_shorten_path(app.cwd, context.temp_allocator)
+
+	cols := terminal_columns()
+	if cols < 48 {
 		fmt.printf(
-			"%s%smimir%s %sprovider=%s  model=%s  thinking=%s  cwd=%s  (/help for commands, Tab to autocomplete)%s\n",
+			"%s%s◈ mimir%s %s%s:%s  think=%s  %s%s\n",
 			ANSI_CYAN, ANSI_BOLD, ANSI_RESET,
-			ANSI_DIM, prov, app.model, think, app.cwd, ANSI_RESET,
+			ANSI_MUTED, prov, app.model, think, short_cwd, ANSI_RESET,
 		)
+		return
+	}
+
+	box_w := clamp(cols - 2, 48, 90)
+	inner_w := box_w - 2 // space between │ and │
+
+	// Top border: ╭─ ◈ mimir ───...─╮
+	title_plain := "─ ◈ mimir "
+	title_cells := utf8_rune_count(transmute([]byte)title_plain)
+	top_fill := max(inner_w - title_cells, 1)
+	fmt.printf(
+		"%s╭─ %s%s◈ mimir%s %s%s╮%s\n",
+		ANSI_MUTED, ANSI_CYAN, ANSI_BOLD, ANSI_RESET,
+		ANSI_MUTED, strings.repeat("─", top_fill, context.temp_allocator), ANSI_RESET,
+	)
+
+	// Helper to print one padded card line with left & right segments
+	print_card_row :: proc(inner_w: int, left_plain, left_styled, right_plain, right_styled: string) {
+		lc := utf8_rune_count(transmute([]byte)left_plain)
+		rc := utf8_rune_count(transmute([]byte)right_plain)
+		if lc + rc + 4 <= inner_w {
+			gap := inner_w - lc - rc - 4
+			fmt.printf(
+				"%s│%s  %s%s%s  %s│%s\n",
+				ANSI_MUTED, ANSI_RESET,
+				left_styled, strings.repeat(" ", gap, context.temp_allocator), right_styled,
+				ANSI_MUTED, ANSI_RESET,
+			)
+		} else {
+			// Truncate combined text if terminal is tight
+			max_c := max(inner_w - 4, 4)
+			trimmed := left_plain
+			if lc > max_c {
+				b := strings.builder_make(context.temp_allocator)
+				cnt := 0
+				for r in left_plain {
+					if cnt + 1 >= max_c {
+						strings.write_rune(&b, '…')
+						break
+					}
+					strings.write_rune(&b, r)
+					cnt += 1
+				}
+				trimmed = strings.to_string(b)
+				lc = max_c
+			}
+			pad := max(inner_w - 4 - lc, 0)
+			fmt.printf(
+				"%s│%s  %s%s  %s│%s\n",
+				ANSI_MUTED, ANSI_RESET,
+				trimmed, strings.repeat(" ", pad, context.temp_allocator),
+				ANSI_MUTED, ANSI_RESET,
+			)
+		}
+	}
+
+	// Row 1: provider · model  ...  think: X · theme: Y
+	r1_left_plain := fmt.tprintf("%s · %s", prov, app.model)
+	r1_left_styled := fmt.tprintf("%s%s%s %s·%s %s%s%s%s", ANSI_MUTED, prov, ANSI_RESET, ANSI_MUTED, ANSI_RESET, ANSI_BOLD, ANSI_CYAN, app.model, ANSI_RESET)
+	think_col := ANSI_PURPLE if think != "off" else ANSI_MUTED
+	r1_right_plain := fmt.tprintf("think:%s  theme:%s", think, theme)
+	r1_right_styled := fmt.tprintf("%sthink:%s%s%s%s  %stheme:%s%s%s%s", ANSI_MUTED, ANSI_RESET, think_col, think, ANSI_RESET, ANSI_MUTED, ANSI_RESET, ANSI_SKY, theme, ANSI_RESET)
+	print_card_row(inner_w, r1_left_plain, r1_left_styled, r1_right_plain, r1_right_styled)
+
+	// Row 2: cwd  ...  /help · Tab · Ctrl-C
+	r2_right_plain := "/help · Tab · Ctrl-C"
+	r2_right_styled := fmt.tprintf("%s/help%s %s·%s %sTab%s %s·%s %sCtrl-C%s", ANSI_SKY, ANSI_RESET, ANSI_MUTED, ANSI_RESET, ANSI_SKY, ANSI_RESET, ANSI_MUTED, ANSI_RESET, ANSI_MUTED, ANSI_RESET)
+	max_cwd := max(inner_w - utf8_rune_count(transmute([]byte)r2_right_plain) - 6, 12)
+	cwd_display := short_cwd
+	if utf8_rune_count(transmute([]byte)cwd_display) > max_cwd {
+		// Keep trailing path segments so project folder stays visible.
+		runes := make([dynamic]rune, 0, len(cwd_display), context.temp_allocator)
+		for r in cwd_display {
+			append(&runes, r)
+		}
+		if len(runes) > max_cwd && max_cwd > 2 {
+			b := strings.builder_make(context.temp_allocator)
+			strings.write_rune(&b, '…')
+			for r in runes[len(runes) - (max_cwd - 1):] {
+				strings.write_rune(&b, r)
+			}
+			cwd_display = strings.to_string(b)
+		}
+	}
+	r2_left_styled := fmt.tprintf("%s%s%s", ANSI_FG_GRAY, cwd_display, ANSI_RESET)
+	print_card_row(inner_w, cwd_display, r2_left_styled, r2_right_plain, r2_right_styled)
+
+	// Bottom border: ╰───...─╯
+	fmt.printf("%s╰%s╯%s\n", ANSI_MUTED, strings.repeat("─", inner_w, context.temp_allocator), ANSI_RESET)
+}
+
+ui_help_print :: proc(app: ^App) {
+	Help_Item :: struct {
+		cmd:  string,
+		desc: string,
+	}
+	Help_Group :: struct {
+		title: string,
+		items: []Help_Item,
+	}
+	groups := [?]Help_Group{
+		{
+			title = "Model & Provider",
+			items = {
+				{"/model <id>", "Switch active model"},
+				{"/models", "List available models"},
+				{"/think <level>", "Set thinking effort (off|low|medium|high)"},
+				{"/provider [name]", "Show or switch provider (copilot|gemini|sierra|ollama)"},
+				{"/login [provider]", "Authenticate with a provider"},
+			},
+		},
+		{
+			title = "Session",
+			items = {
+				{"/sessions [query]", "List saved sessions"},
+				{"/save [id]", "Save current session"},
+				{"/restore [id|#|last]", "Restore a saved session"},
+				{"/fork [turn#] [id]", "Fork session from a turn"},
+				{"/rewind [turn#]", "Rewind conversation to a turn"},
+				{"/export [file.md|html]", "Export conversation"},
+				{"/compact [instr]", "Summarize older turns to free context"},
+				{"/clear", "Clear current session"},
+			},
+		},
+		{
+			title = "Agents & Queue",
+			items = {
+				{"/subagent [opts] <prompt>", "Run an isolated sub-agent"},
+				{"/parallel <t1> ;; <t2>", "Run multiple sub-agents in parallel"},
+				{"/queue [clear|pop]", "Inspect or manage queued messages"},
+			},
+		},
+		{
+			title = "Appearance & Config",
+			items = {
+				{"/theme [name]", "List or switch color theme"},
+				{"/settings", "Show active configuration"},
+				{"/save-settings", "Persist current settings"},
+				{"/system-prompt", "Print effective system prompt"},
+				{"/quit", "Exit mimir"},
+			},
+		},
+	}
+
+	if !app.ui.is_tty {
+		for g in groups {
+			fmt.printf("%s:\n", g.title)
+			for item in g.items {
+				fmt.printf("  %-26s %s\n", item.cmd, item.desc)
+			}
+		}
+		return
+	}
+
+	for g, gi in groups {
+		if gi > 0 {
+			fmt.println()
+		}
+		fmt.printf("%s%s%s%s\n", ANSI_BOLD, ANSI_CYAN, g.title, ANSI_RESET)
+		for item in g.items {
+			fmt.printf("  %s%-26s%s %s%s%s\n", ANSI_SKY, item.cmd, ANSI_RESET, ANSI_MUTED, item.desc, ANSI_RESET)
+		}
 	}
 }
 
 ui_prompt :: proc(app: ^App) {
 	if app.ui.is_tty {
-		fmt.printf("%s%s>%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
+		fmt.printf("%s%s❯%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
 		_ = os.flush(os.stdout)
 	}
 }
@@ -1303,7 +1899,7 @@ ui_error :: proc(app: ^App, msg: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	if app.ui.is_tty {
-		fmt.eprintf("%serror:%s %s\n", ANSI_RED, ANSI_RESET, msg)
+		fmt.eprintf("%s%s✗ error:%s %s\n", ANSI_RED, ANSI_BOLD, ANSI_RESET, msg)
 	} else {
 		fmt.eprintln("error:", msg)
 	}
@@ -1313,7 +1909,7 @@ ui_info :: proc(app: ^App, format: string, args: ..any) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	if app.ui.is_tty {
-		fmt.print(ANSI_DIM)
+		fmt.print(ANSI_MUTED)
 		fmt.printf(format, ..args)
 		fmt.println(ANSI_RESET)
 	} else {

@@ -429,12 +429,13 @@ bracketed_paste_disable :: proc() {
 }
 
 // Compute visual (row, col) position after rendering a buffer with prompt_len prefix
-// and explicit '\n' line breaks, wrapping at `cols`.
+// and explicit '\n' line breaks (with optional cont_len continuation prefix), wrapping at `cols`.
 measure_multiline_layout :: proc(
 	buf: []byte,
 	cursor: int,
 	prompt_len: int,
 	cols: int,
+	cont_len: int = 0,
 ) -> (end_row, end_col, cursor_row, cursor_col: int, end_pending_wrap: bool) {
 	row := 0
 	col := prompt_len
@@ -459,7 +460,11 @@ measure_multiline_layout :: proc(
 		b := buf[i]
 		if b == '\n' {
 			row += 1
-			col = 0
+			col = cont_len
+			if col >= cols {
+				row += col / cols
+				col = col % cols
+			}
 			pending_wrap = false
 			i += 1
 			continue
@@ -525,10 +530,41 @@ sanitize_pasted_bytes :: proc(raw: []byte, allocator := context.temp_allocator) 
 }
 
 @(private = "file")
+write_styled_completion_hint :: proc(out: ^strings.Builder, hint: string) {
+	// `hint` has the plain form: "  tok1 · tok2 · tok3  (+N more)"
+	trimmed := strings.trim_prefix(hint, "  ")
+	if len(trimmed) < len(hint) {
+		strings.write_string(out, "  ")
+	}
+	more_suffix := ""
+	if idx := strings.index(trimmed, "  (+"); idx >= 0 {
+		more_suffix = trimmed[idx:]
+		trimmed = trimmed[:idx]
+	}
+	parts := strings.split(trimmed, " · ", context.temp_allocator)
+	for p, pi in parts {
+		if pi > 0 {
+			strings.write_string(out, ANSI_MUTED)
+			strings.write_string(out, " · ")
+			strings.write_string(out, ANSI_RESET)
+		}
+		strings.write_string(out, ANSI_SKY)
+		strings.write_string(out, p)
+		strings.write_string(out, ANSI_RESET)
+	}
+	if len(more_suffix) > 0 {
+		strings.write_string(out, ANSI_MUTED)
+		strings.write_string(out, more_suffix)
+		strings.write_string(out, ANSI_RESET)
+	}
+}
+
+@(private = "file")
 render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Editor_Render_State) {
 	cols := max(terminal_columns(), 1)
-	prompt_len :: 2 // "> "
-	end_row, _, cursor_row, cursor_col, pending_wrap := measure_multiline_layout(buf, cursor, prompt_len, cols)
+	prompt_len :: 2 // "❯ "
+	cont_len :: 2   // "┆ "
+	end_row, _, cursor_row, cursor_col, pending_wrap := measure_multiline_layout(buf, cursor, prompt_len, cols, cont_len)
 
 	out := strings.builder_make(context.temp_allocator)
 	// Synchronized update + hide cursor during redraw to eliminate flicker.
@@ -545,7 +581,7 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 
 	// Print prompt + buffer in bulk chunks, clearing each line's tail before '\n'
 	// instead of wiping the whole area upfront with \x1b[J.
-	fmt.sbprintf(&out, "%s%s>%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
+	fmt.sbprintf(&out, "%s%s❯%s ", ANSI_CYAN, ANSI_BOLD, ANSI_RESET)
 	chunk_start := 0
 	for i := 0; i < len(buf); i += 1 {
 		b := buf[i]
@@ -556,7 +592,7 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 			if b == '\t' {
 				strings.write_string(&out, "    ")
 			} else if b == '\n' {
-				strings.write_string(&out, "\x1b[K\n")
+				fmt.sbprintf(&out, "\x1b[K\n%s┆ %s", ANSI_MUTED, ANSI_RESET)
 			}
 			chunk_start = i + 1
 		}
@@ -580,7 +616,8 @@ render_editor_line :: proc(buf: []byte, cursor: int, hint: string, state: ^Edito
 	if len(hint) > 0 {
 		hint_cells := utf8_rune_count(transmute([]byte)hint)
 		hint_rows := max((hint_cells + cols - 1) / cols, 1)
-		fmt.sbprintf(&out, "\x1b[K\n%s%s%s", ANSI_DIM, hint, ANSI_RESET)
+		strings.write_string(&out, "\x1b[K\n")
+		write_styled_completion_hint(&out, hint)
 		cur_phys_row = end_row + hint_rows
 		total_rows = buf_rows + hint_rows
 	}
@@ -624,14 +661,14 @@ format_completion_hint :: proc(matches: []string, max_cols: int, allocator: runt
 	strings.write_string(&b, "  ")
 	used := 2
 	for m, i in matches {
-		need := len(m) + (2 if i > 0 else 0)
-		if used + need + 8 > max_cols && i > 0 {
+		need := len(m) + (3 if i > 0 else 0)
+		if used + need + 12 > max_cols && i > 0 {
 			fmt.sbprintf(&b, "  (+%d more)", len(matches) - i)
 			break
 		}
 		if i > 0 {
-			strings.write_string(&b, "  ")
-			used += 2
+			strings.write_string(&b, " · ")
+			used += 3
 		}
 		strings.write_string(&b, m)
 		used += len(m)

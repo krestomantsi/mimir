@@ -537,19 +537,22 @@ is_parallel_safe_call :: proc(call: Tool_Call) -> bool {
 
 @(private = "file")
 Parallel_Tool_Job :: struct {
-	app:    ^App,
-	tools:  []Tool,
-	call:   Tool_Call,
-	alloc:  runtime.Allocator,
-	output: string,
-	is_err: bool,
+	app:     ^App,
+	tools:   []Tool,
+	call:    Tool_Call,
+	alloc:   runtime.Allocator,
+	output:  string,
+	is_err:  bool,
+	elapsed: time.Duration,
 }
 
 @(private = "file")
 parallel_tool_worker :: proc(t: ^thread.Thread) {
 	defer free_all(context.temp_allocator)
 	job := (^Parallel_Tool_Job)(t.data)
+	t0 := time.tick_now()
 	job.output, job.is_err = dispatch_tool(job.tools, job.call, job.alloc, job.app)
+	job.elapsed = time.tick_since(t0)
 }
 
 @(private = "file")
@@ -597,6 +600,7 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 			threads := make([]^thread.Thread, batch_len, context.temp_allocator)
 			if is_root {
 				app.is_running_tool = true
+				ui_set_active_tool(app, fmt.tprintf("%d tools", batch_len))
 			}
 			// Run parallel batch in bounded waves (e.g. max 4 concurrent sub-agents) so we don't overload APIs/threads.
 			wave_limit := SUBAGENT_MAX_PARALLEL if calls[idx].name == "subagent" else batch_len
@@ -616,7 +620,9 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 						threads[k] = th
 						thread.start(th)
 					} else {
+						t0 := time.tick_now()
 						jobs[k].output, jobs[k].is_err = dispatch_tool(app.tools, calls[idx + k], context.allocator, job_app)
+						jobs[k].elapsed = time.tick_since(t0)
 					}
 				}
 				for k := wave_start; k < wave_end; k += 1 {
@@ -628,6 +634,7 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 				}
 			}
 			if is_root {
+				ui_set_active_tool(app, "")
 				app.is_running_tool = false
 				task_input_poll(app)
 			}
@@ -637,7 +644,7 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 				out := strings.clone(jobs[k].output, alloc)
 				delete(jobs[k].output, jobs[k].alloc)
 				if !quiet {
-					ui_tool_result(app, c.name, out, jobs[k].is_err)
+					ui_tool_result(app, c.name, out, jobs[k].is_err, jobs[k].elapsed)
 				}
 				append(
 					&app.turns,
@@ -664,16 +671,20 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 		call := calls[idx]
 		if is_root {
 			task_input_poll(app)
+			ui_set_active_tool(app, call.name)
 		}
 		if !quiet {
 			ui_tool_call(app, call)
 		}
+		t0 := time.tick_now()
 		out, is_err := dispatch_tool(app.tools, call, alloc, app)
+		tool_elapsed := time.tick_since(t0)
 		if is_root {
+			ui_set_active_tool(app, "")
 			task_input_poll(app)
 		}
 		if !quiet {
-			ui_tool_result(app, call.name, out, is_err)
+			ui_tool_result(app, call.name, out, is_err, tool_elapsed)
 		}
 		append(
 			&app.turns,
@@ -1253,52 +1264,68 @@ cmd_models :: proc(app: ^App, args: []string) -> int {
 		fmt.println(raw_json)
 		return 0
 	}
-	print_models_table(models, show_all, auth_provider(app.auth))
+	print_models_table(models, show_all, auth_provider(app.auth), active_model = app.model, is_tty = app.ui.is_tty)
 	return 0
 }
 
-print_models_table :: proc(models: []Copilot_Model, show_all: bool, prov: Provider = .Copilot) {
+print_models_table :: proc(models: []Copilot_Model, show_all: bool, prov: Provider = .Copilot, active_model := "", is_tty := false) {
 	if prov == .Sierra {
-		fmt.printf(
-			"%-34s %-12s %-10s %-12s %s\n",
-			"ID",
-			"PROVIDER",
-			"TYPE",
-			"MAX_TOKENS",
-			"ENDPOINT",
-		)
-		fmt.println(strings.repeat("-", 92, context.temp_allocator))
+		if is_tty {
+			fmt.printf(
+				"%s%s  %-34s %-12s %-10s %-12s %s%s\n",
+				ANSI_BOLD, ANSI_CYAN, "ID", "PROVIDER", "TYPE", "MAX_TOKENS", "ENDPOINT", ANSI_RESET,
+			)
+			ui_divider(94, true)
+		} else {
+			fmt.printf("%-34s %-12s %-10s %-12s %s\n", "ID", "PROVIDER", "TYPE", "MAX_TOKENS", "ENDPOINT")
+			fmt.println(strings.repeat("-", 92, context.temp_allocator))
+		}
 		for m in models {
 			endpoints := strings.join(m.supported_endpoints, ",", context.temp_allocator)
 			if len(endpoints) == 0 {
 				endpoints = "/v1/chat/completions"
 			}
-			fmt.printf(
-				"%-34s %-12s %-10s %-12d %s\n",
-				m.id,
-				m.vendor,
-				m.capabilities.type,
-				m.capabilities.limits.max_output_tokens,
-				endpoints,
-			)
+			if is_tty {
+				is_active := len(active_model) > 0 && m.id == active_model
+				mark := fmt.tprintf("%s●%s", ANSI_GREEN, ANSI_RESET) if is_active else " "
+				id_col := fmt.tprintf("%s%s", ANSI_BOLD, ANSI_CYAN) if is_active else ""
+				fmt.printf(
+					"%s %s%-34s%s %s%-12s%s %s%-10s%s %-12d %s%s%s\n",
+					mark, id_col, m.id, ANSI_RESET,
+					ANSI_SKY, m.vendor, ANSI_RESET,
+					ANSI_MUTED, m.capabilities.type, ANSI_RESET,
+					m.capabilities.limits.max_output_tokens,
+					ANSI_MUTED, endpoints, ANSI_RESET,
+				)
+			} else {
+				fmt.printf(
+					"%-34s %-12s %-10s %-12d %s\n",
+					m.id,
+					m.vendor,
+					m.capabilities.type,
+					m.capabilities.limits.max_output_tokens,
+					endpoints,
+				)
+			}
 		}
-		fmt.printf(
-			"\nShowing %d SIERRA models (pass --json for raw response)\n",
-			len(models),
-		)
+		if is_tty {
+			fmt.printf("\n%sShowing %d SIERRA models (pass --json for raw response)%s\n", ANSI_MUTED, len(models), ANSI_RESET)
+		} else {
+			fmt.printf("\nShowing %d SIERRA models (pass --json for raw response)\n", len(models))
+		}
 		return
 	}
 
-	fmt.printf(
-		"%-34s %-12s %-10s %-10s %-8s %s\n",
-		"ID",
-		"VENDOR",
-		"TYPE",
-		"CONTEXT",
-		"TOOLS",
-		"ENDPOINTS",
-	)
-	fmt.println(strings.repeat("-", 100, context.temp_allocator))
+	if is_tty {
+		fmt.printf(
+			"%s%s  %-34s %-12s %-10s %-10s %-7s %s%s\n",
+			ANSI_BOLD, ANSI_CYAN, "ID", "VENDOR", "TYPE", "CONTEXT", "TOOLS", "ENDPOINTS", ANSI_RESET,
+		)
+		ui_divider(102, true)
+	} else {
+		fmt.printf("%-34s %-12s %-10s %-10s %-8s %s\n", "ID", "VENDOR", "TYPE", "CONTEXT", "TOOLS", "ENDPOINTS")
+		fmt.println(strings.repeat("-", 100, context.temp_allocator))
+	}
 	shown := 0
 	for m in models {
 		if !show_all && (!m.model_picker_enabled || m.policy.state == "disabled") {
@@ -1308,22 +1335,46 @@ print_models_table :: proc(models: []Copilot_Model, show_all: bool, prov: Provid
 		if len(endpoints) == 0 {
 			endpoints = "-"
 		}
-		fmt.printf(
-			"%-34s %-12s %-10s %-10d %-8v %s\n",
-			m.id,
-			m.vendor,
-			m.capabilities.type,
-			m.capabilities.limits.max_context_window_tokens,
-			m.capabilities.supports.tool_calls,
-			endpoints,
-		)
+		if is_tty {
+			is_active := len(active_model) > 0 && m.id == active_model
+			mark := fmt.tprintf("%s●%s", ANSI_GREEN, ANSI_RESET) if is_active else " "
+			id_col := fmt.tprintf("%s%s", ANSI_BOLD, ANSI_CYAN) if is_active else ""
+			ctx_str := format_tokens_short(i64(m.capabilities.limits.max_context_window_tokens), context.temp_allocator)
+			tools_str := fmt.tprintf("%s✓%s      ", ANSI_GREEN, ANSI_RESET) if m.capabilities.supports.tool_calls else fmt.tprintf("%s✗%s      ", ANSI_MUTED, ANSI_RESET)
+			fmt.printf(
+				"%s %s%-34s%s %s%-12s%s %s%-10s%s %-10s %s %s%s%s\n",
+				mark, id_col, m.id, ANSI_RESET,
+				ANSI_SKY, m.vendor, ANSI_RESET,
+				ANSI_MUTED, m.capabilities.type, ANSI_RESET,
+				ctx_str,
+				tools_str,
+				ANSI_MUTED, endpoints, ANSI_RESET,
+			)
+		} else {
+			fmt.printf(
+				"%-34s %-12s %-10s %-10d %-8v %s\n",
+				m.id,
+				m.vendor,
+				m.capabilities.type,
+				m.capabilities.limits.max_context_window_tokens,
+				m.capabilities.supports.tool_calls,
+				endpoints,
+			)
+		}
 		shown += 1
 	}
-	fmt.printf(
-		"\nShowing %d of %d models (pass --all for full catalogue, --json for raw response)\n",
-		shown,
-		len(models),
-	)
+	if is_tty {
+		fmt.printf(
+			"\n%sShowing %d of %d models (pass --all for full catalogue, --json for raw response)%s\n",
+			ANSI_MUTED, shown, len(models), ANSI_RESET,
+		)
+	} else {
+		fmt.printf(
+			"\nShowing %d of %d models (pass --all for full catalogue, --json for raw response)\n",
+			shown,
+			len(models),
+		)
+	}
 }
 
 print_settings :: proc(app: ^App) {
@@ -1333,44 +1384,94 @@ print_settings :: proc(app: ^App) {
 	if len(prov) == 0 {
 		prov = provider_name(auth_provider(app.auth)) if auth_has_credentials(app.auth) else "auto"
 	}
-	fmt.printf("settings file:  %s\n", path)
+	theme := app.theme if len(app.theme) > 0 else "default"
+
+	if !app.ui.is_tty {
+		fmt.printf("settings file:  %s\n", path)
+		if proj_path, pok := project_settings_file_path(app.cwd, context.temp_allocator); pok && os.exists(proj_path) {
+			fmt.printf("project config: %s (active override)\n", proj_path)
+		}
+		fmt.printf("provider:       %s\n", prov)
+		fmt.printf("model:          %s\n", app.model)
+		fmt.printf("api:            %s\n", api_mode_name(app.api))
+		fmt.printf("thinking_level: %s\n", think)
+		fmt.printf("theme:          %s\n", theme)
+		if app.max_turns <= 0 {
+			fmt.println("max_turns:      unbounded (0)")
+		} else {
+			fmt.printf("max_turns:      %d\n", app.max_turns)
+		}
+		fmt.printf("timeout_secs:   %d (first-event)\n", app.timeout_secs)
+		if app.idle_timeout_secs <= 0 {
+			fmt.println("idle_timeout:   disabled (0)")
+		} else {
+			fmt.printf("idle_timeout:   %ds\n", app.idle_timeout_secs)
+		}
+		fmt.printf("tools_enabled:  %v\n", len(app.tools) > 0)
+		fmt.printf(
+			"auto_compact:   %v (reserve=%d, keep_recent=%d)\n",
+			app.compaction.enabled,
+			app.compaction.reserve_tokens,
+			app.compaction.keep_recent_tokens,
+		)
+		if len(app.system_prompt) > 0 {
+			fmt.printf("system_prompt:  %s\n", app.system_prompt)
+		} else {
+			fmt.printf("system_prompt:  (default)\n%s\n", effective_system_prompt(app, context.temp_allocator))
+		}
+		return
+	}
+
+	kv :: proc(k, v: string, val_col := "") {
+		if len(val_col) > 0 {
+			fmt.printf("  %s%-16s%s %s%s%s\n", ANSI_MUTED, k, ANSI_RESET, val_col, v, ANSI_RESET)
+		} else {
+			fmt.printf("  %s%-16s%s %s\n", ANSI_MUTED, k, ANSI_RESET, v)
+		}
+	}
+
+	fmt.printf("%s%sSettings%s\n", ANSI_BOLD, ANSI_CYAN, ANSI_RESET)
+	ui_divider(64, true)
+	kv("settings file", path, ANSI_FG_GRAY)
 	if proj_path, pok := project_settings_file_path(app.cwd, context.temp_allocator); pok && os.exists(proj_path) {
-		fmt.printf("project config: %s (active override)\n", proj_path)
+		kv("project config", fmt.tprintf("%s (active override)", proj_path), ANSI_YELLOW)
 	}
-	fmt.printf("provider:       %s\n", prov)
-	fmt.printf("model:          %s\n", app.model)
-	fmt.printf("api:            %s\n", api_mode_name(app.api))
-	fmt.printf("thinking_level: %s\n", think)
-	fmt.printf("theme:          %s\n", app.theme if len(app.theme) > 0 else "default")
+	kv("provider", prov, ANSI_SKY)
+	kv("model", app.model, fmt.tprintf("%s%s", ANSI_BOLD, ANSI_CYAN))
+	kv("api", api_mode_name(app.api))
+	kv("thinking_level", think, ANSI_PURPLE if think != "off" else ANSI_MUTED)
+	kv("theme", theme, ANSI_SKY)
 	if app.max_turns <= 0 {
-		fmt.println("max_turns:      unbounded (0)")
+		kv("max_turns", "unbounded (0)", ANSI_MUTED)
 	} else {
-		fmt.printf("max_turns:      %d\n", app.max_turns)
+		kv("max_turns", fmt.tprintf("%d", app.max_turns))
 	}
-	fmt.printf("timeout_secs:   %d (first-event)\n", app.timeout_secs)
+	kv("timeout_secs", fmt.tprintf("%d (first-event)", app.timeout_secs))
 	if app.idle_timeout_secs <= 0 {
-		fmt.println("idle_timeout:   disabled (0)")
+		kv("idle_timeout", "disabled (0)", ANSI_MUTED)
 	} else {
-		fmt.printf("idle_timeout:   %ds\n", app.idle_timeout_secs)
+		kv("idle_timeout", fmt.tprintf("%ds", app.idle_timeout_secs))
 	}
-	fmt.printf("tools_enabled:  %v\n", len(app.tools) > 0)
-	fmt.printf(
-		"auto_compact:   %v (reserve=%d, keep_recent=%d)\n",
-		app.compaction.enabled,
-		app.compaction.reserve_tokens,
-		app.compaction.keep_recent_tokens,
+	tools_on := len(app.tools) > 0
+	kv("tools_enabled", "true" if tools_on else "false", ANSI_GREEN if tools_on else ANSI_MUTED)
+	compact_col := ANSI_GREEN if app.compaction.enabled else ANSI_MUTED
+	kv(
+		"auto_compact",
+		fmt.tprintf("%v (reserve=%d, keep_recent=%d)", app.compaction.enabled, app.compaction.reserve_tokens, app.compaction.keep_recent_tokens),
+		compact_col,
 	)
 	if len(app.system_prompt) > 0 {
-		fmt.printf("system_prompt:  %s\n", app.system_prompt)
+		kv("system_prompt", app.system_prompt)
 	} else {
-		fmt.printf("system_prompt:  (default)\n%s\n", effective_system_prompt(app, context.temp_allocator))
+		kv("system_prompt", "(default)", ANSI_MUTED)
+		fmt.printf("%s%s%s\n", ANSI_MUTED, effective_system_prompt(app, context.temp_allocator), ANSI_RESET)
 	}
 }
 
 cmd_sessions :: proc(app: ^App, args: []string) -> int {
 	query := strings.join(args, " ", context.temp_allocator) if len(args) > 0 else ""
 	items := session_list(context.temp_allocator)
-	print_sessions_table(items, filter_query = query, current_cwd = app.cwd)
+	print_sessions_table(items, filter_query = query, current_cwd = app.cwd, is_tty = app.ui.is_tty, active_id = app.session_id)
 	return 0
 }
 
@@ -1497,10 +1598,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 	}
 	switch parse_slash_command(fields[0]) {
 	case .Help:
-		ui_info(
-			app,
-			"Commands: /model <id>  /think off|low|medium|high  /theme [name]  /models  /provider [copilot|gemini|sierra|ollama]  /sessions [query]  /save [id]  /restore [id|#|last]  /fork [turn#] [id]  /rewind [turn#]  /export [file.md|html]  /subagent [opts] <prompt>  /parallel <t1> ;; <t2>  /compact [instructions]  /queue [clear]  /settings  /save-settings  /system-prompt  /login [copilot|gemini|sierra|ollama]  /clear  /quit",
-		)
+		ui_help_print(app)
 	case .Model:
 		if len(fields) > 1 {
 			if fields[1] != app.model {
@@ -1549,7 +1647,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 			ui_error(app, err)
 		} else {
 			app.models = models
-			print_models_table(models, false, auth_provider(app.auth))
+			print_models_table(models, false, auth_provider(app.auth), active_model = app.model, is_tty = app.ui.is_tty)
 		}
 	case .Settings:
 		print_settings(app)
@@ -1602,7 +1700,7 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 			query = strings.trim_space(line[sp + 1:])
 		}
 		items := session_list(context.temp_allocator)
-		print_sessions_table(items, filter_query = query, current_cwd = app.cwd)
+		print_sessions_table(items, filter_query = query, current_cwd = app.cwd, is_tty = app.ui.is_tty, active_id = app.session_id)
 	case .Save:
 		explicit := fields[1] if len(fields) > 1 else ""
 		path, err := session_save(app, explicit)

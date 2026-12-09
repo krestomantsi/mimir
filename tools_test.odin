@@ -7,6 +7,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:testing"
 import "core:time"
+import "core:unicode/utf8"
 import curl "vendor:curl"
 
 @(private = "file")
@@ -1322,4 +1323,221 @@ test_themes :: proc(t: ^testing.T) {
 	testing.expect(t, cok2 && cmd2 == .Theme)
 	testing.expect_value(t, parse_slash_command("/theme"), Slash_Command.Theme)
 	testing.expect_value(t, parse_slash_command("/themes"), Slash_Command.Theme)
+}
+
+@(test)
+test_grep_edge_cases :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_grep_edge_*", context.temp_allocator)
+	testing.expect(t, err == nil)
+	defer os.remove_all(tmp_dir)
+
+	sub_dir, _ := filepath.join({tmp_dir, "excluded_dir"}, context.temp_allocator)
+	_ = os.make_directory_all(sub_dir)
+	keep_dir, _ := filepath.join({tmp_dir, "kept_dir"}, context.temp_allocator)
+	_ = os.make_directory_all(keep_dir)
+
+	f_main, _ := filepath.join({tmp_dir, "sample.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(
+		f_main,
+		transmute([]byte)string(
+			"line1\n" +
+			"line2 [lit]\n" +
+			"line3\n" +
+			"line4\n" +
+			"line5\n" +
+			"line6\n" +
+			"line7 [lit]\n" +
+			"line8\n" +
+			"line9\n",
+		),
+	)
+	f_excl, _ := filepath.join({sub_dir, "hidden.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f_excl, transmute([]byte)string("needle_in_excluded\n"))
+	f_kept, _ := filepath.join({keep_dir, "visible.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f_kept, transmute([]byte)string("needle_in_kept\n"))
+
+	tools := default_tools()
+
+	// 1. Explicit regex=false (literal) and regex=true (valid + invalid error)
+	out, is_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"[lit]","regex":false}}`, f_main)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2:line2 [lit]"), out)
+	testing.expect(t, strings.contains(out, "7:line7 [lit]"), out)
+
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"line[27]","regex":true}}`, f_main)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2:line2 [lit]"), out)
+	testing.expect(t, strings.contains(out, "7:line7 [lit]"), out)
+
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"[unclosed","regex":true}}`, f_main)},
+		context.temp_allocator,
+	)
+	testing.expect(t, is_err, out)
+	testing.expect(t, strings.contains(out, "invalid regex"), out)
+
+	// 2. Relative root "." returns relative display paths (not full absolute paths)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = `{"path":".","glob":"tools.odin","pattern":"tool_grep :: proc"}`},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.has_prefix(out, "## tools.odin\n"), out)
+
+	// 3. context + limit counts matching lines (not context lines) and keeps full trailing context
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"[lit]","literal":true,"context":2,"limit":1}}`, f_main)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "1-line1"), out)
+	testing.expect(t, strings.contains(out, "2:line2 [lit]"), out)
+	testing.expect(t, strings.contains(out, "3-line3"), out)
+	testing.expect(t, strings.contains(out, "4-line4"), out)
+	testing.expect(t, !strings.contains(out, "5-line5"), out)
+	testing.expect(t, !strings.contains(out, "7:line7"), out)
+	testing.expect(t, strings.contains(out, "truncated at 1 matches"), out)
+
+	// 4. Multiple line ranges on the same file (semicolon-separated and comma-separated)
+	semi_path := fmt.tprintf("%s:1-3;%s:6-8", f_main, f_main)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"[lit]","literal":true}}`, semi_path)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2:line2 [lit]"), out)
+	testing.expect(t, strings.contains(out, "7:line7 [lit]"), out)
+
+	comma_path := fmt.tprintf("%s:1-3,6-8", f_main)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"[lit]","literal":true}}`, comma_path)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2:line2 [lit]"), out)
+	testing.expect(t, strings.contains(out, "7:line7 [lit]"), out)
+
+	// 5. skip >= total_files returns a clear message instead of empty string
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"needle","skip":99}}`, tmp_dir)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "skip=99 exceeds total"), out)
+
+	// 6. Directory !glob exclusions prune matching directories
+	excl_path := fmt.tprintf("%s;!excluded_dir", tmp_dir)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"needle"}}`, excl_path)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "kept_dir/visible.txt"), out)
+	testing.expect(t, !strings.contains(out, "excluded_dir"), out)
+
+	excl_slash_path := fmt.tprintf("%s;!excluded_dir/", tmp_dir)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"needle"}}`, excl_slash_path)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "kept_dir/visible.txt"), out)
+	testing.expect(t, !strings.contains(out, "excluded_dir"), out)
+
+	// 7. UTF-8 safe preview truncation
+	f_utf8, _ := filepath.join({tmp_dir, "utf8.txt"}, context.temp_allocator)
+	long_line := fmt.tprintf("%s\u00e9\u00e9\u00e9\n", strings.repeat("a", MAX_GREP_LINE_LENGTH - 1, context.temp_allocator))
+	_ = os.write_entire_file(f_utf8, transmute([]byte)long_line)
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "grep", arguments = fmt.tprintf(`{{"path":%q,"pattern":"aaa"}}`, f_utf8)},
+		context.temp_allocator,
+	)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "..."), out)
+	testing.expect(t, utf8.valid_string(out), out)
+}
+
+@(test)
+test_ui_visual_helpers :: proc(t: ^testing.T) {
+	// Tool summary formatting
+	testing.expect_value(t, ui_format_tool_summary("read", `{"path":"ui.odin","offset":10,"limit":50}`), "ui.odin:10+50")
+	testing.expect_value(t, ui_format_tool_summary("read", `{"path":"ui.odin"}`), "ui.odin")
+	testing.expect_value(t, ui_format_tool_summary("edit", `{"path":"main.odin","old_text":"a","new_text":"b"}`), "main.odin")
+	testing.expect_value(t, ui_format_tool_summary("grep", `{"pattern":"ui_banner","path":"ui.odin","glob":"*.odin"}`), `"ui_banner"  in ui.odin  (*.odin)`)
+	testing.expect_value(t, ui_format_tool_summary("bash", `{"command":"odin test ."}`), "odin test .")
+	testing.expect_value(t, ui_format_tool_summary("subagent", `{"mode":"worker","label":"refactor","worktree":true,"prompt":"do x"}`), "[worker +worktree] refactor")
+	testing.expect_value(t, ui_format_tool_summary("subagents", `{"tasks":[{"prompt":"a"},{"prompt":"b"}]}`), "2 parallel task(s)")
+	testing.expect_value(t, ui_format_tool_summary("custom", `not valid json`), "not valid json")
+
+	// Context bar thresholds and fill levels
+	bar0, col0 := ui_format_context_bar(0.0, 8)
+	testing.expect_value(t, bar0, "▱▱▱▱▱▱▱▱")
+	testing.expect_value(t, col0, ANSI_GREEN)
+
+	bar_low, col_low := ui_format_context_bar(2.0, 8)
+	testing.expect_value(t, bar_low, "▰▱▱▱▱▱▱▱")
+	testing.expect_value(t, col_low, ANSI_GREEN)
+
+	bar_mid, col_mid := ui_format_context_bar(62.5, 8)
+	testing.expect_value(t, bar_mid, "▰▰▰▰▰▱▱▱")
+	testing.expect_value(t, col_mid, ANSI_YELLOW)
+
+	bar_hi, col_hi := ui_format_context_bar(95.0, 8)
+	testing.expect_value(t, bar_hi, "▰▰▰▰▰▰▰▰")
+	testing.expect_value(t, col_hi, ANSI_RED)
+
+	// Braille spinner wraps cleanly
+	testing.expect_value(t, ui_spinner_frame(0), UI_SPINNER_FRAMES[0])
+	testing.expect_value(t, ui_spinner_frame(250 * time.Millisecond), UI_SPINNER_FRAMES[2])
+	testing.expect_value(t, ui_spinner_frame(1000 * time.Millisecond), UI_SPINNER_FRAMES[0])
+
+	// Multiline prompt layout with continuation gutter (cont_len = 2)
+	ml := transmute([]byte)string("line1\nline2")
+	er, _, cr, cc, _ := measure_multiline_layout(ml, len(ml), 2, 80, 2)
+	testing.expect_value(t, er, 1)
+	testing.expect_value(t, cr, 1)
+	testing.expect_value(t, cc, 7)
+
+	// Markdown framed code block, table separator, and OSC 8 hyperlinks
+	in_code := false
+	code_lang := ""
+	defer if len(code_lang) > 0 { delete(code_lang, context.allocator) }
+	open_fence := ui_format_markdown_line("```odin", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(open_fence, "╭─") && strings.contains(open_fence, "odin"))
+	code_line := ui_format_markdown_line("x := 1", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(code_line, "│ "))
+	close_fence := ui_format_markdown_line("```", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(close_fence, "╰"))
+
+	sep_line := ui_format_markdown_line("| --- | :---: |", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(sep_line, "├") && strings.contains(sep_line, "┼") && strings.contains(sep_line, "┤"))
+
+	link_line := ui_format_markdown_line("See [Odin](https://odin-lang.org)", &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(link_line, "\x1b]8;;https://odin-lang.org\x1b\\"))
+
+	// Theme muted color derivation & reset
+	defer _, _ = theme_apply("default")
+	_, ok_dark := theme_apply("catppuccin")
+	testing.expect(t, ok_dark && strings.has_prefix(ANSI_MUTED, "\x1b[38;2;"))
+	_, ok_light := theme_apply("catppuccin-latte")
+	testing.expect(t, ok_light && strings.has_prefix(ANSI_MUTED, "\x1b[38;2;"))
+	_, ok_def := theme_apply("default")
+	testing.expect(t, ok_def && ANSI_MUTED == ANSI_DEFAULT_MUTED)
 }

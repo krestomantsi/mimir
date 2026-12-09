@@ -399,7 +399,7 @@ session_load :: proc(app: ^App, target := "last") -> (summary: Session_Summary, 
 	return summary, ""
 }
 
-print_sessions_table :: proc(items: []Session_Summary, filter_query := "", current_cwd := "") {
+print_sessions_table :: proc(items: []Session_Summary, filter_query := "", current_cwd := "", is_tty := false, active_id := "") {
 	filtered := make([dynamic]Session_Summary, 0, len(items), context.temp_allocator)
 	q_lower := strings.to_lower(strings.trim_space(filter_query), context.temp_allocator)
 	norm_cwd, _ := strings.replace_all(current_cwd, "\\", "/", context.temp_allocator)
@@ -438,39 +438,77 @@ print_sessions_table :: proc(items: []Session_Summary, filter_query := "", curre
 		}
 	}
 
-	print_row :: proc(orig_idx: int, s: Session_Summary) {
+	print_row :: proc(orig_idx: int, s: Session_Summary, is_tty: bool, active_id: string) {
 		ctx_str := format_tokens_short(s.context_tokens, context.temp_allocator)
 		cost_str := fmt.tprintf("$%.4f", s.total_cost_usd)
-		fmt.printf(
-			"%-3d %-21s %-22s %-6d %-9s %-8s %s\n",
-			orig_idx,
-			s.id,
-			s.model,
-			s.turn_count,
-			ctx_str,
-			cost_str,
-			s.preview,
-		)
+		if is_tty {
+			is_active := len(active_id) > 0 && s.id == active_id
+			mark := fmt.tprintf("%s●%s", ANSI_GREEN, ANSI_RESET) if is_active else " "
+			id_col := fmt.tprintf("%s%s", ANSI_BOLD, ANSI_CYAN) if is_active else ANSI_SKY
+			fmt.printf(
+				"%s %-3d %s%-21s%s %s%-22s%s %-6d %s%-9s%s %s%-8s%s %s%s%s\n",
+				mark,
+				orig_idx,
+				id_col, s.id, ANSI_RESET,
+				ANSI_FG_GRAY, s.model, ANSI_RESET,
+				s.turn_count,
+				ANSI_MUTED, ctx_str, ANSI_RESET,
+				ANSI_MUTED, cost_str, ANSI_RESET,
+				ANSI_MUTED, s.preview, ANSI_RESET,
+			)
+		} else {
+			fmt.printf(
+				"%-3d %-21s %-22s %-6d %-9s %-8s %s\n",
+				orig_idx,
+				s.id,
+				s.model,
+				s.turn_count,
+				ctx_str,
+				cost_str,
+				s.preview,
+			)
+		}
 	}
 
-	fmt.printf("%-3s %-21s %-22s %-6s %-9s %-8s %s\n", "#", "ID", "MODEL", "TURNS", "CONTEXT", "COST", "FIRST PROMPT")
-	fmt.println(strings.repeat("-", 104, context.temp_allocator))
+	if is_tty {
+		fmt.printf(
+			"%s%s  %-3s %-21s %-22s %-6s %-9s %-8s %s%s\n",
+			ANSI_BOLD, ANSI_CYAN, "#", "ID", "MODEL", "TURNS", "CONTEXT", "COST", "FIRST PROMPT", ANSI_RESET,
+		)
+		ui_divider(104, true)
+	} else {
+		fmt.printf("%-3s %-21s %-22s %-6s %-9s %-8s %s\n", "#", "ID", "MODEL", "TURNS", "CONTEXT", "COST", "FIRST PROMPT")
+		fmt.println(strings.repeat("-", 104, context.temp_allocator))
+	}
 
 	if len(cur_group) > 0 && len(other_group) > 0 {
-		fmt.printf("  [current project: %s]\n", norm_cwd)
-		for fi in cur_group {
-			print_row(fi + 1, filtered[fi])
+		if is_tty {
+			fmt.printf("  %s▸ current project:%s %s%s%s\n", ANSI_YELLOW, ANSI_RESET, ANSI_MUTED, norm_cwd, ANSI_RESET)
+		} else {
+			fmt.printf("  [current project: %s]\n", norm_cwd)
 		}
-		fmt.println("  [other projects]")
+		for fi in cur_group {
+			print_row(fi + 1, filtered[fi], is_tty, active_id)
+		}
+		if is_tty {
+			fmt.printf("  %s▸ other projects%s\n", ANSI_MUTED, ANSI_RESET)
+		} else {
+			fmt.println("  [other projects]")
+		}
 		for fi in other_group {
-			print_row(fi + 1, filtered[fi])
+			print_row(fi + 1, filtered[fi], is_tty, active_id)
 		}
 	} else {
 		for s, i in filtered {
-			print_row(i + 1, s)
+			print_row(i + 1, s, is_tty, active_id)
 		}
 	}
-	fmt.println("\nRestore with: /restore <id|#|last>  or  mimir --resume [id|#|last]")
+	if is_tty {
+		fmt.printf("\n%sRestore with:%s %s/restore <id|#|last>%s  %sor%s  %smimir --resume [id|#|last]%s\n",
+			ANSI_MUTED, ANSI_RESET, ANSI_SKY, ANSI_RESET, ANSI_MUTED, ANSI_RESET, ANSI_SKY, ANSI_RESET)
+	} else {
+		fmt.println("\nRestore with: /restore <id|#|last>  or  mimir --resume [id|#|last]")
+	}
 }
 
 // Rewind conversation turns to the N-th user turn (1-indexed).
@@ -672,7 +710,11 @@ print_restored_history :: proc(app: ^App, max_items := 6) {
 	if len(shown) == 0 {
 		return
 	}
-	ui_info(app, "--- recent restored messages ---")
+	if app.ui.is_tty {
+		fmt.printf("%s── recent restored messages ──%s\n", ANSI_MUTED, ANSI_RESET)
+	} else {
+		ui_info(app, "--- recent restored messages ---")
+	}
 	for i := len(shown) - 1; i >= 0; i -= 1 {
 		t := app.turns[shown[i]]
 		preview := strings.trim_space(t.text)
@@ -684,8 +726,8 @@ print_restored_history :: proc(app: ^App, max_items := 6) {
 		}
 		label := "you" if t.role == .User else "mimir"
 		if app.ui.is_tty {
-			color := ANSI_CYAN if t.role == .User else ANSI_DIM
-			fmt.printf("  %s%s:%s %s\n", color, label, ANSI_RESET, preview)
+			color := ANSI_CYAN if t.role == .User else ANSI_PURPLE
+			fmt.printf("  %s│%s %s%-5s%s  %s%s%s\n", ANSI_MUTED, ANSI_RESET, color, label, ANSI_RESET, ANSI_FG_GRAY, preview, ANSI_RESET)
 		} else {
 			fmt.printf("  %s: %s\n", label, preview)
 		}

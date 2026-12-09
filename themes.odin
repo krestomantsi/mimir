@@ -556,7 +556,7 @@ THEMES :: [?]Theme_Palette{
 
 // Static buffers for generated 24-bit ANSI escape sequences (zero heap allocations).
 @(private = "file")
-theme_ansi_bufs: [12][32]u8
+theme_ansi_bufs: [13][32]u8
 
 @(private = "file")
 hex_digit :: proc(c: u8) -> (u8, bool) {
@@ -599,6 +599,20 @@ format_ansi_rgb :: proc(slot: int, hex: string, is_bg: bool) -> string {
 	return fmt.bprintf(theme_ansi_bufs[slot][:], "\x1b[%s;2;%d;%d;%dm", mode, r, g, b)
 }
 
+@(private = "file")
+format_ansi_muted :: proc(slot: int, fg_hex, bg_hex: string) -> string {
+	fr, fg, fb, ok1 := parse_hex_rgb(fg_hex)
+	br, bg, bb, ok2 := parse_hex_rgb(bg_hex)
+	if !ok1 || !ok2 {
+		return ANSI_DEFAULT_MUTED
+	}
+	// Blend 55% foreground + 45% background for crisp secondary text on both dark and light themes.
+	r := u8((int(fr) * 55 + int(br) * 45) / 100)
+	g := u8((int(fg) * 55 + int(bg) * 45) / 100)
+	b := u8((int(fb) * 55 + int(bb) * 45) / 100)
+	return fmt.bprintf(theme_ansi_bufs[slot][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+}
+
 theme_find :: proc(name: string) -> (Theme_Palette, bool) {
 	trimmed := strings.trim_space(name)
 	if len(trimmed) == 0 {
@@ -635,6 +649,7 @@ theme_apply :: proc(name: string) -> (applied_name: string, ok: bool) {
 		ANSI_BG_DARK = ANSI_DEFAULT_BG_DARK
 		ANSI_BG_CODE = ANSI_DEFAULT_BG_CODE
 		ANSI_FG_GRAY = ANSI_DEFAULT_FG_GRAY
+		ANSI_MUTED   = ANSI_DEFAULT_MUTED
 		return t.name, true
 	}
 
@@ -650,45 +665,66 @@ theme_apply :: proc(name: string) -> (applied_name: string, ok: bool) {
 	ANSI_BG_DARK = format_ansi_rgb(9, t.bg_dark, true)
 	ANSI_BG_CODE = format_ansi_rgb(10, t.bg_code, true)
 	ANSI_FG_GRAY = format_ansi_rgb(11, t.fg_gray, false)
+	ANSI_MUTED   = format_ansi_muted(12, t.fg_gray, t.bg_dark)
 	return t.name, true
 }
 
 theme_list_print :: proc(active_theme: string, is_tty: bool) {
 	active := active_theme if len(active_theme) > 0 else "default"
-	fmt.printf("Available themes (%d):\n", len(THEMES))
+	if is_tty {
+		fmt.printf("%s%sAvailable themes%s %s(%d)%s\n", ANSI_BOLD, ANSI_CYAN, ANSI_RESET, ANSI_MUTED, len(THEMES), ANSI_RESET)
+		ui_divider(56, true)
+	} else {
+		fmt.printf("Available themes (%d):\n", len(THEMES))
+	}
 	for t in THEMES {
-		marker := "*" if strings.equal_fold(t.name, active) else " "
+		is_active := strings.equal_fold(t.name, active)
 		kind := "light" if t.is_light else "dark "
-		if is_tty && t.name != "default" {
-			// Render small color swatch using the theme's accent palette.
-			sw_bufs: [5][32]u8
-			c1 := ""
-			c2 := ""
-			c3 := ""
-			c4 := ""
-			c5 := ""
-			if r, g, b, ok := parse_hex_rgb(t.cyan); ok {
-				c1 = fmt.bprintf(sw_bufs[0][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+		if is_tty {
+			marker := fmt.tprintf("%s●%s", ANSI_GREEN, ANSI_RESET) if is_active else " "
+			name_col := fmt.tprintf("%s%s", ANSI_BOLD, ANSI_CYAN) if is_active else ""
+			kind_col := ANSI_YELLOW if t.is_light else ANSI_MUTED
+			if t.name != "default" {
+				// Render small color swatch using the theme's accent palette.
+				sw_bufs: [5][32]u8
+				c1 := ""
+				c2 := ""
+				c3 := ""
+				c4 := ""
+				c5 := ""
+				if r, g, b, ok := parse_hex_rgb(t.cyan); ok {
+					c1 = fmt.bprintf(sw_bufs[0][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+				}
+				if r, g, b, ok := parse_hex_rgb(t.green); ok {
+					c2 = fmt.bprintf(sw_bufs[1][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+				}
+				if r, g, b, ok := parse_hex_rgb(t.yellow); ok {
+					c3 = fmt.bprintf(sw_bufs[2][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+				}
+				if r, g, b, ok := parse_hex_rgb(t.purple); ok {
+					c4 = fmt.bprintf(sw_bufs[3][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+				}
+				if r, g, b, ok := parse_hex_rgb(t.red); ok {
+					c5 = fmt.bprintf(sw_bufs[4][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+				}
+				fmt.printf(
+					"  %s %s%-28s%s %s[%s]%s %s██%s██%s██%s██%s██%s\n",
+					marker, name_col, t.name, ANSI_RESET, kind_col, kind, ANSI_RESET, c1, c2, c3, c4, c5, ANSI_RESET,
+				)
+			} else {
+				fmt.printf(
+					"  %s %s%-28s%s %s[%s]%s %s(terminal defaults)%s\n",
+					marker, name_col, t.name, ANSI_RESET, kind_col, kind, ANSI_RESET, ANSI_MUTED, ANSI_RESET,
+				)
 			}
-			if r, g, b, ok := parse_hex_rgb(t.green); ok {
-				c2 = fmt.bprintf(sw_bufs[1][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
-			}
-			if r, g, b, ok := parse_hex_rgb(t.yellow); ok {
-				c3 = fmt.bprintf(sw_bufs[2][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
-			}
-			if r, g, b, ok := parse_hex_rgb(t.purple); ok {
-				c4 = fmt.bprintf(sw_bufs[3][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
-			}
-			if r, g, b, ok := parse_hex_rgb(t.red); ok {
-				c5 = fmt.bprintf(sw_bufs[4][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
-			}
-			fmt.printf(
-				"  %s %-28s [%s] %s██%s██%s██%s██%s██%s\n",
-				marker, t.name, kind, c1, c2, c3, c4, c5, ANSI_RESET,
-			)
 		} else {
+			marker := "*" if is_active else " "
 			fmt.printf("  %s %-28s [%s]\n", marker, t.name, kind)
 		}
 	}
-	fmt.printf("\nActive theme: %s\n", active)
+	if is_tty {
+		fmt.printf("\n%sActive theme:%s %s%s%s\n", ANSI_MUTED, ANSI_RESET, ANSI_BOLD, active, ANSI_RESET)
+	} else {
+		fmt.printf("\nActive theme: %s\n", active)
+	}
 }

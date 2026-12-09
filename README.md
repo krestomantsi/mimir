@@ -129,19 +129,132 @@ Settings are saved to `~/.config/mimir/settings.json` and loaded automatically o
 
 Other interactive commands: `/provider`, `/theme`, `/settings`, `/system-prompt`, `/sessions [query]`, `/save [id]`, `/restore [id|#|last]`, `/fork [turn#] [id]`, `/rewind [turn#]`, `/export [path.md|path.html]`, `/subagent`, `/parallel`, `/compact [instructions]`, `/queue [clear]`, `/clear`, `/help`, `/quit`.
 
-## Benchmark Comparison
+## Benchmarks
 
-Measured on Linux (x86-64) running the same tool-use task across `mimir`, `pi` (v1.6.1), and `opencode` (v1.19.6) using GitHub Copilot's `gemini-4-neon` (median of 3 runs via `/usr/bin/time`):
+Comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi) (`v19.4.9`, default configuration) on three multi-step coding tasks using GitHub Copilot's `gemini-4-neon` model with `low` thinking effort.
 
-> **Prompt:** `"Read README.md and count how many '##' headings it contains. Reply with only the integer."`
+### Methodology
 
-| Harness | Task Time (median) | Startup (`--help`) | Peak RAM (Max RSS) | Binary / Package Size |
-| :--- | ---: | ---: | ---: | ---: |
-| **mimir** | **6.51s** | **5.1 ms** | **16.6 MiB** | **984 KiB** (single binary, dynamic `libcurl`) |
-| **pi** | 8.54s | 1253.5 ms | 155.3 MiB | 230 MiB (120 MiB Node.js + 110 MiB JS/deps) |
-| **opencode** | 12.32s | 757.5 ms | 483.8 MiB | 206 MiB (single bundled binary) |
+- **Machine**: Linux x86-64 (WSL2, Intel Core i7-11850H, 16 vCPUs)
+- **Harnesses**:
+  - `mimir`: built from source at commit `15982b6` with `odin build . -out:mimir -o:speed` (1.46 MiB binary)
+  - `omp`: `v19.4.9` (default settings, no custom extensions or MCP servers)
+- **Model & Pricing**: GitHub Copilot `gemini-4-neon` (`low` thinking). Both harnesses calculate cost using identical Copilot billing rates: `$3.00 / 1M` uncached input tokens, `$0.15 / 1M` cached input tokens, and `$15.00 / 1M` output tokens.
+- **Run Protocol**: 3 runs per task per harness (18 runs total), alternating `mimir` and `omp` each round (R1 → R2 → R3) to reduce transient API latency bias. Each run executes in a fresh temporary workspace (`mktemp -d`) and is independently verified after completion.
+- **Metrics**:
+  - **Total Time**: Wall-clock elapsed time from process launch to exit.
+  - **Max Memory (`VmHWM`)**: Peak resident set size of the harness process itself, sampled from `/proc/<pid>/status` (`VmHWM`) every 20 ms. (Measuring the harness process directly avoids conflating harness memory with child build tools such as `odin test`/`odin build`, which peak at ~455 MiB RSS in both harnesses.)
+  - **Tool Calls**: Total tool invocations recorded in `mimir`'s session JSON / `omp`'s `--mode json` event stream (no subagents were spawned in any run).
+  - **Total Cost**: Cumulative USD cost across all turns in the run.
 
-*Note: Dont take these benchmarks seriously. Most of the task wall-clock time is server-side LLM inference latency (which varies across runs); `mimir`'s lower total time comes from near-instant startup, lower harness overhead, and a smaller tool/prompt payload.*
+### Results (Median of 3 Runs)
+
+All 18/18 runs passed independent verification.
+
+| Task | Harness | Pass | Total Time (median) | Max Memory (`VmHWM`) | Tool Calls | Total Cost |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: |
+| **1. Codebase Audit** *(read-only + `odin test`)* | **mimir** | 3/3 | **54.73s** | **70.7 MiB** | **13** | **$0.1158** |
+| | **omp** | 3/3 | 83.62s | 366.9 MiB | 16 | $0.2352 |
+| **2. Feature + Tests** *(Odin CLI subcommand)* | **mimir** | 3/3 | **102.91s** | **28.1 MiB** | **14** | **$0.2410** |
+| | **omp** | 3/3 | 181.80s | 355.7 MiB | 23 | $0.4913 |
+| **3. Greenfield SQL Engine** *(Python + 20+ tests)* | **mimir** | 3/3 | **150.20s** | **17.8 MiB** | **9** | **$0.3813** |
+| | **omp** | 3/3 | 212.36s | 321.1 MiB | 13 | $0.4656 |
+
+<details>
+<summary>Per-run raw measurements (all 18 runs)</summary>
+
+| Task | Harness | Run | Time | Max Memory (`VmHWM`) | Tree Max RSS | Turns | Tool Calls | Cost (USD) | Verified |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| 1. Codebase Audit | mimir | 1 | 47.84s | 83.2 MiB | 453.8 MiB | 4 | 15 | $0.1108 | pass |
+| 1. Codebase Audit | mimir | 2 | 55.08s | 54.5 MiB | 453.2 MiB | 4 | 13 | $0.1422 | pass |
+| 1. Codebase Audit | mimir | 3 | 54.73s | 70.7 MiB | 454.1 MiB | 4 | 13 | $0.1158 | pass |
+| 1. Codebase Audit | omp | 1 | 83.36s | 358.4 MiB | 453.9 MiB | 4 | 18 | $0.2411 | pass |
+| 1. Codebase Audit | omp | 2 | 84.62s | 373.3 MiB | 453.8 MiB | 4 | 16 | $0.2318 | pass |
+| 1. Codebase Audit | omp | 3 | 83.62s | 366.9 MiB | 454.5 MiB | 4 | 16 | $0.2352 | pass |
+| 2. Feature + Tests | mimir | 1 | 102.91s | 27.0 MiB | 456.9 MiB | 9 | 14 | $0.2313 | pass |
+| 2. Feature + Tests | mimir | 2 | 109.42s | 34.0 MiB | 455.5 MiB | 10 | 15 | $0.2410 | pass |
+| 2. Feature + Tests | mimir | 3 | 99.28s | 28.1 MiB | 456.0 MiB | 8 | 14 | $0.2577 | pass |
+| 2. Feature + Tests | omp | 1 | 169.20s | 355.7 MiB | 457.1 MiB | 13 | 23 | $0.4244 | pass |
+| 2. Feature + Tests | omp | 2 | 181.80s | 349.4 MiB | 457.6 MiB | 16 | 26 | $0.4913 | pass |
+| 2. Feature + Tests | omp | 3 | 192.29s | 359.5 MiB | 456.5 MiB | 15 | 21 | $0.5073 | pass |
+| 3. Greenfield SQL | mimir | 1 | 150.20s | 17.8 MiB | 18.1 MiB | 7 | 9 | $0.3813 | pass |
+| 3. Greenfield SQL | mimir | 2 | 160.97s | 17.9 MiB | 18.1 MiB | 9 | 9 | $0.3824 | pass |
+| 3. Greenfield SQL | mimir | 3 | 127.44s | 17.7 MiB | 18.1 MiB | 3 | 6 | $0.2861 | pass |
+| 3. Greenfield SQL | omp | 1 | 198.74s | 321.1 MiB | 320.8 MiB | 5 | 7 | $0.4455 | pass |
+| 3. Greenfield SQL | omp | 2 | 212.36s | 322.9 MiB | 322.9 MiB | 8 | 13 | $0.4656 | pass |
+| 3. Greenfield SQL | omp | 3 | 221.54s | 310.3 MiB | 309.6 MiB | 8 | 14 | $0.4838 | pass |
+
+</details>
+
+### Reproducing the Benchmarks
+
+Each run uses the exact CLI invocations below inside a fresh temporary directory (`mktemp -d`; populated with a copy of this repository for Tasks 1–2, or empty for Task 3):
+
+```sh
+# mimir (metrics read from the newly created JSON in ~/.config/mimir/sessions/)
+./mimir run --provider copilot --model gemini-4-neon --think low "<PROMPT>"
+
+# omp (metrics parsed from JSONL turn_end events on stdout)
+omp -p --mode json --no-session --model github-copilot/gemini-4-neon --thinking low --auto-approve "<PROMPT>"
+```
+
+<details>
+<summary>Exact prompts & verification checks for all 3 tasks</summary>
+
+#### Task 1: Multi-file Codebase Audit (Read-only + Test Run)
+- **Workspace**: Clean copy of `mimir` (commit `15982b6`).
+- **Verification**: Exit code 0, non-empty Markdown report covering all 5 sections, no modified files.
+- **Prompt**:
+```text
+Audit this repository and produce a concise Markdown report with the following 5 sections:
+1. **Built-in Tools**: List every built-in tool defined in `tools.odin` with its required and optional parameters.
+2. **Slash Commands**: List every slash command in `main.odin` and verify whether each has a matching autocomplete entry in `input.odin` (note any discrepancies).
+3. **Providers & Wire Protocols**: List every provider in the `Provider` enum and which HTTP endpoints/wire protocols each uses in `copilot.odin`.
+4. **Concurrency**: List every mutex field in `App` and state the lock-ordering rule documented in the repository.
+5. **Tests**: Run `odin test .` and report the exact pass/fail count and test names from `tools_test.odin`.
+Do not modify any files.
+```
+
+#### Task 2: Feature Implementation & Unit Tests in Odin (`mimir stats`)
+- **Workspace**: Fresh copy of `mimir` (commit `15982b6`) per run.
+- **Verification**: Independent `odin test .`, `odin build . -out:mimir_test_bin`, and running `./mimir_test_bin stats --dir <synthetic_dir>` containing valid + corrupt JSON files.
+- **Prompt**:
+```text
+Implement a new CLI subcommand `mimir stats [--dir <path>]` that scans saved session `.json` files in `~/.config/mimir/sessions` (or `--dir <path>` if provided), aggregates statistics across all valid session files (skipping corrupt/unreadable JSON files without crashing), and prints:
+- total sessions
+- total input tokens, cached tokens, output tokens, and total tokens
+- total estimated cost in USD (formatted to 4 decimal places)
+- per-model breakdown (session count, total tokens, total cost) sorted by session count descending.
+
+Requirements:
+1. Follow the repository's existing conventions in `AGENTS.md` (update `Command`, `parse_command`, `run()`, `usage()` in `main.odin`, and add helper/aggregation code in `session.odin` or a new `stats.odin`).
+2. Write thorough unit tests in `stats_test.odin` covering: empty directory, aggregating multiple valid session files across multiple models, skipping malformed JSON files, and sorting the per-model breakdown.
+3. Run `odin test .` and `odin build . -out:mimir` and ensure both succeed with zero errors.
+```
+
+#### Task 3: Greenfield Multi-module SQL Engine & Test Suite (Python)
+- **Workspace**: Empty temporary directory per run.
+- **Verification**: All 5 required files exist and `python3 -m unittest discover -s tests -v` exits 0 with all tests passing.
+- **Prompt**:
+```text
+Create a standalone Python package `mini_db` (using only the Python standard library) that implements an in-memory relational SQL engine, split across:
+- `mini_db/__init__.py` (exports `Database`, `QueryError`)
+- `mini_db/lexer.py` (tokenizer for SQL keywords, identifiers, integer/float/string/null literals, operators, punctuation)
+- `mini_db/parser.py` (recursive-descent parser into AST nodes)
+- `mini_db/engine.py` (`Database.execute(sql)` supporting `CREATE TABLE`, `INSERT INTO`, `SELECT ... FROM ... [INNER JOIN ... ON ...] [WHERE ...] [ORDER BY ... [ASC|DESC]] [LIMIT ...]`, `UPDATE ... SET ... [WHERE ...]`, `DELETE FROM ... [WHERE ...]`, with `AND`/`OR`/`NOT` and `=`, `!=`, `<`, `<=`, `>`, `>=` predicates, plus `SELECT *` and column projections, raising `QueryError` on invalid syntax or unknown tables/columns)
+- `tests/test_mini_db.py` (at least 20 `unittest` test cases covering every statement type, joins, complex boolean `WHERE` precedence, `ORDER BY`, `LIMIT`, `UPDATE`, `DELETE`, and `QueryError` edge cases).
+
+Run `python3 -m unittest discover -s tests -v` and ensure all tests pass.
+```
+
+</details>
+
+### Observations & Trade-offs
+
+- **Memory footprint**: Because `mimir` is a native Odin binary, its peak process RSS stays between **17.7–83.2 MiB** (higher on Task 1 due to parallel multi-file reads/greps in memory; ~18 MiB on Task 3), compared to **310–373 MiB** for `omp`'s runtime. When tasks invoke heavy external compilers (`odin test`/`odin build`), overall process-tree RSS (~455 MiB) is dominated by the compiler in both harnesses.
+- **Cost & token usage**: `mimir` sends a smaller initial system prompt and tool schema (~3.2K input tokens vs ~11.4K for `omp` on a minimal prompt). Prompt caching absorbs much of `omp`'s larger prefix on multi-turn tasks, so the remaining cost difference comes mainly from `omp` taking more assistant turns and generating more output tokens ($15/1M) on these tasks.
+- **Wall-clock time**: Most elapsed time in both harnesses is remote LLM inference latency. `mimir` finished faster primarily because it completed tasks in fewer turns and generated fewer output tokens—not because local tool execution speed was the bottleneck.
+- **Scope & fairness**: `omp` includes a much broader default feature set (LSP integration, AST tools, skills, extensions, richer planning/TUI workflows) that adds baseline prompt and memory overhead even when unused on self-contained tasks like these. Conversely, on larger codebases where LSP diagnostics or AST rewriting save debugging iterations, those features can pay for themselves. Results will also vary with model choice, thinking level, and server-side latency.
 
 ## Files
 

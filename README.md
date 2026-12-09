@@ -132,7 +132,7 @@ Other interactive commands: `/provider`, `/theme`, `/settings`, `/system-prompt`
 ## Benchmarks
 
 *In general benchmarks are useless and must not be taken seriously. At best they are an indication of the order of magnitude of how mimir/omp perform.*
-Below is a comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi) (`v19.4.9`, default configuration) on three multi-step coding tasks using GitHub Copilot's `gemini-4-neon` model with `low` thinking effort.
+Below is a comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi) (`v19.4.9`, default configuration) on three multi-step coding tasks using GitHub Copilot's `gemini-4-neon` model.
 
 ### Methodology
 
@@ -140,50 +140,64 @@ Below is a comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi
 - **Harnesses**:
   - `mimir`: built from source at commit `15982b6` with `odin build . -out:mimir -o:speed` (1.46 MiB binary)
   - `omp`: `v19.4.9` (default settings, no custom extensions or MCP servers)
-- **Model & Pricing**: GitHub Copilot `gemini-4-neon` (`low` thinking). Both harnesses calculate cost using identical Copilot billing rates: `$3.00 / 1M` uncached input tokens, `$0.15 / 1M` cached input tokens, and `$15.00 / 1M` output tokens.
-- **Run Protocol**: 3 runs per task per harness (18 runs total), alternating `mimir` and `omp` each round (R1 → R2 → R3) to reduce transient API latency bias. Each run executes in a fresh temporary workspace (`mktemp -d`) and is independently verified after completion.
+- **Model, Reasoning Effort & Pricing**:
+  - Both harnesses run GitHub Copilot's `gemini-4-neon` and calculate cost using identical Copilot billing rates: `$3.00 / 1M` uncached input tokens, `$0.15 / 1M` cached input tokens, and `$15.00 / 1M` output tokens.
+  - **Reasoning effort parity**: `omp v19.4.9` marks `github-copilot/gemini-4-neon` with `compatConfig.supportsReasoningEffort: false`, so it omits `reasoning_effort` regardless of `--thinking` and always receives Copilot's server-default reasoning effort (~2.5K output tokens on a control math prompt across `off`/`low`/`medium`/`high`/`xhigh`). To compare apples-to-apples at identical reasoning effort, the primary `mimir` runs below use `--think off` (which also omits `reasoning_effort`, matching Copilot's server default). For reference, `mimir --think low` (which actively sends `"reasoning_effort": "low"`) is also shown separately.
+- **Run Protocol**: 3 runs per task per configuration, each in a fresh temporary workspace (`mktemp -d`) and independently verified after completion.
 - **Metrics**:
   - **Total Time**: Wall-clock elapsed time from process launch to exit.
   - **Max Memory (`VmHWM`)**: Peak resident set size of the harness process itself, sampled from `/proc/<pid>/status` (`VmHWM`) every 20 ms. (Measuring the harness process directly avoids conflating harness memory with child build tools such as `odin test`/`odin build`, which peak at ~455 MiB RSS in both harnesses.)
   - **Tool Calls**: Total tool invocations recorded in `mimir`'s session JSON / `omp`'s `--mode json` event stream (no subagents were spawned in any run).
   - **Total Cost**: Cumulative USD cost across all turns in the run.
 
-### Results (Median of 3 Runs)
+### Results (Median of 3 Runs, Matched Server-Default Reasoning Effort)
 
-All 18/18 runs passed independent verification.
+All 27/27 runs (18 matched-effort + 9 `mimir --think low`) passed independent verification.
 
 | Task | Harness | Pass | Total Time (median) | Max Memory (`VmHWM`) | Tool Calls | Total Cost |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: |
-| **1. Codebase Audit** *(read-only + `odin test`)* | **mimir** | 3/3 | **54.73s** | **70.7 MiB** | **13** | **$0.1158** |
-| | **omp** | 3/3 | 83.62s | 366.9 MiB | 16 | $0.2352 |
-| **2. Feature + Tests** *(Odin CLI subcommand)* | **mimir** | 3/3 | **102.91s** | **28.1 MiB** | **14** | **$0.2410** |
-| | **omp** | 3/3 | 181.80s | 355.7 MiB | 23 | $0.4913 |
-| **3. Greenfield SQL Engine** *(Python + 20+ tests)* | **mimir** | 3/3 | **150.20s** | **17.8 MiB** | **9** | **$0.3813** |
-| | **omp** | 3/3 | 212.36s | 321.1 MiB | 13 | $0.4656 |
+| **1. Codebase Audit** *(read-only + `odin test`)* | **mimir** *(default effort)* | 3/3 | **81.86s** | **79.0 MiB** | **15** | **$0.1980** |
+| | **omp** *(default effort)* | 3/3 | 83.62s | 366.9 MiB | 16 | $0.2352 |
+| | *mimir (`--think low`)* | *3/3* | *54.73s* | *70.7 MiB* | *13* | *$0.1158* |
+| **2. Feature + Tests** *(Odin CLI subcommand)* | **mimir** *(default effort)* | 3/3 | **147.22s** | **33.7 MiB** | **17** | **$0.3715** |
+| | **omp** *(default effort)* | 3/3 | 181.80s | 355.7 MiB | 23 | $0.4913 |
+| | *mimir (`--think low`)* | *3/3* | *102.91s* | *28.1 MiB* | *14* | *$0.2410* |
+| **3. Greenfield SQL Engine** *(Python + 20+ tests)* | **mimir** *(default effort)* | 3/3 | 234.71s | **18.2 MiB** | **8** | $0.4743 |
+| | **omp** *(default effort)* | 3/3 | **212.36s** | 321.1 MiB | 13 | **$0.4656** |
+| | *mimir (`--think low`)* | *3/3* | *150.20s* | *17.8 MiB* | *9* | *$0.3813* |
 
 <details>
-<summary>Per-run raw measurements (all 18 runs)</summary>
+<summary>Per-run raw measurements (all 27 runs)</summary>
 
 | Task | Harness | Run | Time | Max Memory (`VmHWM`) | Tree Max RSS | Turns | Tool Calls | Cost (USD) | Verified |
 | :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| 1. Codebase Audit | mimir | 1 | 47.84s | 83.2 MiB | 453.8 MiB | 4 | 15 | $0.1108 | pass |
-| 1. Codebase Audit | mimir | 2 | 55.08s | 54.5 MiB | 453.2 MiB | 4 | 13 | $0.1422 | pass |
-| 1. Codebase Audit | mimir | 3 | 54.73s | 70.7 MiB | 454.1 MiB | 4 | 13 | $0.1158 | pass |
-| 1. Codebase Audit | omp | 1 | 83.36s | 358.4 MiB | 453.9 MiB | 4 | 18 | $0.2411 | pass |
-| 1. Codebase Audit | omp | 2 | 84.62s | 373.3 MiB | 453.8 MiB | 4 | 16 | $0.2318 | pass |
-| 1. Codebase Audit | omp | 3 | 83.62s | 366.9 MiB | 454.5 MiB | 4 | 16 | $0.2352 | pass |
-| 2. Feature + Tests | mimir | 1 | 102.91s | 27.0 MiB | 456.9 MiB | 9 | 14 | $0.2313 | pass |
-| 2. Feature + Tests | mimir | 2 | 109.42s | 34.0 MiB | 455.5 MiB | 10 | 15 | $0.2410 | pass |
-| 2. Feature + Tests | mimir | 3 | 99.28s | 28.1 MiB | 456.0 MiB | 8 | 14 | $0.2577 | pass |
-| 2. Feature + Tests | omp | 1 | 169.20s | 355.7 MiB | 457.1 MiB | 13 | 23 | $0.4244 | pass |
-| 2. Feature + Tests | omp | 2 | 181.80s | 349.4 MiB | 457.6 MiB | 16 | 26 | $0.4913 | pass |
-| 2. Feature + Tests | omp | 3 | 192.29s | 359.5 MiB | 456.5 MiB | 15 | 21 | $0.5073 | pass |
-| 3. Greenfield SQL | mimir | 1 | 150.20s | 17.8 MiB | 18.1 MiB | 7 | 9 | $0.3813 | pass |
-| 3. Greenfield SQL | mimir | 2 | 160.97s | 17.9 MiB | 18.1 MiB | 9 | 9 | $0.3824 | pass |
-| 3. Greenfield SQL | mimir | 3 | 127.44s | 17.7 MiB | 18.1 MiB | 3 | 6 | $0.2861 | pass |
-| 3. Greenfield SQL | omp | 1 | 198.74s | 321.1 MiB | 320.8 MiB | 5 | 7 | $0.4455 | pass |
-| 3. Greenfield SQL | omp | 2 | 212.36s | 322.9 MiB | 322.9 MiB | 8 | 13 | $0.4656 | pass |
-| 3. Greenfield SQL | omp | 3 | 221.54s | 310.3 MiB | 309.6 MiB | 8 | 14 | $0.4838 | pass |
+| 1. Codebase Audit | mimir (default) | 1 | 72.24s | 79.0 MiB | 453.7 MiB | 5 | 15 | $0.1731 | pass |
+| 1. Codebase Audit | mimir (default) | 2 | 83.69s | 94.9 MiB | 453.0 MiB | 5 | 17 | $0.2879 | pass |
+| 1. Codebase Audit | mimir (default) | 3 | 81.86s | 64.4 MiB | 454.0 MiB | 4 | 14 | $0.1980 | pass |
+| 1. Codebase Audit | omp (default) | 1 | 83.36s | 358.4 MiB | 453.9 MiB | 4 | 18 | $0.2411 | pass |
+| 1. Codebase Audit | omp (default) | 2 | 84.62s | 373.3 MiB | 453.8 MiB | 4 | 16 | $0.2318 | pass |
+| 1. Codebase Audit | omp (default) | 3 | 83.62s | 366.9 MiB | 454.5 MiB | 4 | 16 | $0.2352 | pass |
+| 1. Codebase Audit | mimir (`low`) | 1 | 47.84s | 83.2 MiB | 453.8 MiB | 4 | 15 | $0.1108 | pass |
+| 1. Codebase Audit | mimir (`low`) | 2 | 55.08s | 54.5 MiB | 453.2 MiB | 4 | 13 | $0.1422 | pass |
+| 1. Codebase Audit | mimir (`low`) | 3 | 54.73s | 70.7 MiB | 454.1 MiB | 4 | 13 | $0.1158 | pass |
+| 2. Feature + Tests | mimir (default) | 1 | 151.07s | 39.4 MiB | 457.6 MiB | 14 | 21 | $0.3600 | pass |
+| 2. Feature + Tests | mimir (default) | 2 | 147.22s | 33.7 MiB | 456.7 MiB | 10 | 16 | $0.3715 | pass |
+| 2. Feature + Tests | mimir (default) | 3 | 147.09s | 30.2 MiB | 456.4 MiB | 11 | 17 | $0.4390 | pass |
+| 2. Feature + Tests | omp (default) | 1 | 169.20s | 355.7 MiB | 457.1 MiB | 13 | 23 | $0.4244 | pass |
+| 2. Feature + Tests | omp (default) | 2 | 181.80s | 349.4 MiB | 457.6 MiB | 16 | 26 | $0.4913 | pass |
+| 2. Feature + Tests | omp (default) | 3 | 192.29s | 359.5 MiB | 456.5 MiB | 15 | 21 | $0.5073 | pass |
+| 2. Feature + Tests | mimir (`low`) | 1 | 102.91s | 27.0 MiB | 456.9 MiB | 9 | 14 | $0.2313 | pass |
+| 2. Feature + Tests | mimir (`low`) | 2 | 109.42s | 34.0 MiB | 455.5 MiB | 10 | 15 | $0.2410 | pass |
+| 2. Feature + Tests | mimir (`low`) | 3 | 99.28s | 28.1 MiB | 456.0 MiB | 8 | 14 | $0.2577 | pass |
+| 3. Greenfield SQL | mimir (default) | 1 | 333.52s | 17.9 MiB | 18.2 MiB | 8 | 7 | $0.4570 | pass |
+| 3. Greenfield SQL | mimir (default) | 2 | 225.02s | 18.2 MiB | 18.1 MiB | 9 | 8 | $0.4743 | pass |
+| 3. Greenfield SQL | mimir (default) | 3 | 234.71s | 18.2 MiB | 18.3 MiB | 11 | 10 | $0.5035 | pass |
+| 3. Greenfield SQL | omp (default) | 1 | 198.74s | 321.1 MiB | 320.8 MiB | 5 | 7 | $0.4455 | pass |
+| 3. Greenfield SQL | omp (default) | 2 | 212.36s | 322.9 MiB | 322.9 MiB | 8 | 13 | $0.4656 | pass |
+| 3. Greenfield SQL | omp (default) | 3 | 221.54s | 310.3 MiB | 309.6 MiB | 8 | 14 | $0.4838 | pass |
+| 3. Greenfield SQL | mimir (`low`) | 1 | 150.20s | 17.8 MiB | 18.1 MiB | 7 | 9 | $0.3813 | pass |
+| 3. Greenfield SQL | mimir (`low`) | 2 | 160.97s | 17.9 MiB | 18.1 MiB | 9 | 9 | $0.3824 | pass |
+| 3. Greenfield SQL | mimir (`low`) | 3 | 127.44s | 17.7 MiB | 18.1 MiB | 3 | 6 | $0.2861 | pass |
 
 </details>
 
@@ -192,11 +206,14 @@ All 18/18 runs passed independent verification.
 Each run uses the exact CLI invocations below inside a fresh temporary directory (`mktemp -d`; populated with a copy of this repository for Tasks 1–2, or empty for Task 3):
 
 ```sh
-# mimir (metrics read from the newly created JSON in ~/.config/mimir/sessions/)
+# mimir — matched server-default reasoning effort (omits reasoning_effort)
+./mimir run --provider copilot --model gemini-4-neon --think off "<PROMPT>"
+
+# mimir — explicit low reasoning effort
 ./mimir run --provider copilot --model gemini-4-neon --think low "<PROMPT>"
 
-# omp (metrics parsed from JSONL turn_end events on stdout)
-omp -p --mode json --no-session --model github-copilot/gemini-4-neon --thinking low --auto-approve "<PROMPT>"
+# omp — server-default reasoning effort (metrics parsed from JSONL turn_end events)
+omp -p --mode json --no-session --model github-copilot/gemini-4-neon --auto-approve "<PROMPT>"
 ```
 
 <details>
@@ -252,9 +269,12 @@ Run `python3 -m unittest discover -s tests -v` and ensure all tests pass.
 
 ### Observations & Trade-offs
 
-- **Memory footprint**: Because `mimir` is a native Odin binary, its peak process RSS stays between **17.7–83.2 MiB** (higher on Task 1 due to parallel multi-file reads/greps in memory; ~18 MiB on Task 3), compared to **310–373 MiB** for `omp`'s runtime. When tasks invoke heavy external compilers (`odin test`/`odin build`), overall process-tree RSS (~455 MiB) is dominated by the compiler in both harnesses.
-- **Cost & token usage**: `mimir` sends a smaller initial system prompt and tool schema (~3.2K input tokens vs ~11.4K for `omp` on a minimal prompt). Prompt caching absorbs much of `omp`'s larger prefix on multi-turn tasks, so the remaining cost difference comes mainly from `omp` taking more assistant turns and generating more output tokens ($15/1M) on these tasks.
-- **Wall-clock time**: Most elapsed time in both harnesses is remote LLM inference latency. `mimir` finished faster primarily because it completed tasks in fewer turns and generated fewer output tokens—not because local tool execution speed was the bottleneck.
+- **Memory footprint**: Because `mimir` is a native Odin binary, its peak process RSS stays between **17.7–94.9 MiB** (higher on Task 1 due to parallel multi-file reads/greps in memory; ~18 MiB on Task 3), compared to **310–373 MiB** for `omp`'s runtime. When tasks invoke heavy external compilers (`odin test`/`odin build`), overall process-tree RSS (~455 MiB) is dominated by the compiler in both harnesses.
+- **Cost & wall-clock time at matched effort**: Once reasoning effort is matched (both omitting `reasoning_effort`), the two harnesses are much closer than a naive `--think low` vs `--thinking low` comparison suggests:
+  - On **Task 1** (read-only audit), median wall-clock time is nearly identical (81.86s vs 83.62s), while `mimir` is ~16% cheaper ($0.1980 vs $0.2352) due to a smaller system prompt/tool schema (~3.2K vs ~11.4K initial input tokens).
+  - On **Task 2** (multi-file Odin feature + tests), `mimir` is ~19% faster (147.22s vs 181.80s) and ~24% cheaper ($0.3715 vs $0.4913), completing in fewer turns (11 vs 15) and tool calls (17 vs 23).
+  - On **Task 3** (greenfield Python), `omp` was slightly faster (212.36s vs 234.71s) and marginally cheaper ($0.4656 vs $0.4743) because ~22K output tokens ($15/1M) dominate both latency and cost, outweighing `mimir`'s smaller prompt prefix.
+- **Reasoning effort control**: Because `mimir` sends `"reasoning_effort"` on `gemini-4-neon`, passing `--think low` cuts median cost by 20–42% and wall-clock time by 30–36% while still passing 9/9 verification checks. `omp v19.4.9` currently disables `reasoning_effort` for this model in its compat table (`supportsReasoningEffort: false`), so it cannot tune effort down on `gemini-4-neon` yet.
 - **Scope & fairness**: `omp` includes a much broader default feature set (LSP integration, AST tools, skills, extensions, richer planning/TUI workflows) that adds baseline prompt and memory overhead even when unused on self-contained tasks like these. Conversely, on larger codebases where LSP diagnostics or AST rewriting save debugging iterations, those features can pay for themselves. Results will also vary with model choice, thinking level, and server-side latency.
 
 ## Files

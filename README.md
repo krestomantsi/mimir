@@ -131,7 +131,8 @@ Other interactive commands: `/provider`, `/theme`, `/settings`, `/system-prompt`
 
 ## Benchmarks
 
-Comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi) (`v19.4.9`, default configuration) on three multi-step coding tasks using GitHub Copilot's `gemini-4-neon` model with `low` thinking effort.
+*In general benchmarks are useless and must not be taken seriously. At best they are an indication of the order of magnitude of how mimir/omp perform.*
+Below is a comparison of `mimir` and [`omp`](https://github.com/can1357/oh-my-pi) (`v19.4.9`, default configuration) on three multi-step coding tasks using GitHub Copilot's `gemini-4-neon` model with `low` thinking effort.
 
 ### Methodology
 

@@ -235,7 +235,8 @@ run_subagent_task :: proc(
 		max_turns = SUBAGENT_HARD_MAX_TURNS
 	}
 
-	label := subagent_label_for(spec, batch_idx, context.temp_allocator)
+	label := subagent_label_for(spec, batch_idx, context.allocator)
+	defer delete(label, context.allocator)
 
 	// Snapshot parent auth/base_url under auth_mu so parallel threads never race on refresh.
 	sync.mutex_lock(&parent.auth_mu)
@@ -273,7 +274,8 @@ run_subagent_task :: proc(
 	child.preferred_provider = parent.preferred_provider
 	child.auth = auth_snap
 	child.base_url = base_url_snap
-	child.model = strings.trim_space(spec.model) if len(strings.trim_space(spec.model)) > 0 else parent.model
+	spec_model := strings.trim_space(spec.model)
+	child.model = strings.clone(spec_model, app_session_allocator(&child)) if len(spec_model) > 0 else parent.model
 	child.api = parent.api
 	child.thinking_level = parent.thinking_level
 	child.cwd = wt_path if use_worktree else parent.cwd
@@ -309,7 +311,7 @@ run_subagent_task :: proc(
 	for step := 0; step < max_turns; step += 1 {
 		defer free_all(context.temp_allocator)
 
-		if parent.cancel || child.cancel {
+		if sync.atomic_load_explicit(&parent.cancel, .Relaxed) || sync.atomic_load_explicit(&child.cancel, .Relaxed) {
 			ui_subagent_event(parent, label, "cancelled", is_error = true)
 			final_out = strings.clone("(subagent cancelled by user)", allocator)
 			final_err = true
@@ -341,7 +343,7 @@ run_subagent_task :: proc(
 			if len(strings.trim_space(turn.text)) > 0 {
 				last_text = turn.text
 			}
-			if stall_continuations < MAX_STALL_CONTINUATIONS && !parent.cancel && !child.cancel {
+			if stall_continuations < MAX_STALL_CONTINUATIONS && !sync.atomic_load_explicit(&parent.cancel, .Relaxed) && !sync.atomic_load_explicit(&child.cancel, .Relaxed) {
 				stall_continuations += 1
 				ui_subagent_event(parent, label, fmt.tprintf("stream dropped (%s); continuing (%d/%d)", err, stall_continuations, MAX_STALL_CONTINUATIONS))
 				delete(err, context.allocator)
@@ -409,7 +411,7 @@ run_subagent_task :: proc(
 		tool_calls_run += len(turn.tool_calls)
 
 		cancelled := execute_turn_tool_calls(&child, turn.tool_calls, child_alloc, quiet = true)
-		if cancelled || parent.cancel {
+		if cancelled || sync.atomic_load_explicit(&parent.cancel, .Relaxed) {
 			ui_subagent_event(parent, label, "cancelled", is_error = true)
 			final_out = strings.clone("(subagent cancelled by user)", allocator)
 			final_err = true
@@ -518,7 +520,7 @@ run_subagent_batch :: proc(parent: ^App, args: Subagent_Batch_Args, allocator: r
 
 	// 1. Run parallel-safe tasks (explore + worktree-isolated workers) in bounded waves of size max_par.
 	for start := 0; start < len(parallel_indices); start += max_par {
-		if parent.cancel {
+		if sync.atomic_load_explicit(&parent.cancel, .Relaxed) {
 			for k := start; k < len(parallel_indices); k += 1 {
 				ji := parallel_indices[k]
 				jobs[ji].output = strings.clone("(subagent cancelled by user)", context.allocator)
@@ -553,7 +555,7 @@ run_subagent_batch :: proc(parent: ^App, args: Subagent_Batch_Args, allocator: r
 
 	// 2. Run shared-cwd worker tasks sequentially to prevent conflicting file writes.
 	for ji in serial_indices {
-		if parent.cancel {
+		if sync.atomic_load_explicit(&parent.cancel, .Relaxed) {
 			jobs[ji].output = strings.clone("(subagent cancelled by user)", context.allocator)
 			jobs[ji].is_err = true
 			continue

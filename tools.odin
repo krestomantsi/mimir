@@ -7,6 +7,7 @@ import "core:os"
 import "core:path/filepath"
 import "core:slice"
 import "core:strings"
+import "core:sync"
 import "core:text/regex"
 import "core:time"
 
@@ -262,11 +263,12 @@ is_default_ignored_dir :: proc(name: string) -> bool {
 // --- Lightweight .gitignore parser using glob_match ---
 
 Gitignore_Rule :: struct {
-	pattern:    string,
-	negated:    bool,
-	dir_only:   bool,
-	has_slash:  bool,
-	base_rel:   string, // directory containing the .gitignore relative to search root ("" for root)
+	pattern:         string,
+	negated:         bool,
+	dir_only:        bool,
+	has_slash:       bool,
+	base_rel:        string, // directory containing the .gitignore relative to search root ("" for root)
+	ancestor_prefix: string, // path from ancestor .gitignore dir down to search root ("" when not ancestor)
 }
 
 Gitignore_Matcher :: struct {
@@ -299,7 +301,8 @@ gitignore_init :: proc(root: string, allocator := context.temp_allocator) -> Git
 		}
 		// Load from outermost ancestor down to root (skip root itself; loaded below with base_rel="").
 		for i := len(ancestors) - 1; i >= 1; i -= 1 {
-			gitignore_load_file(&m, ancestors[i], "", allocator)
+			anc_prefix := relative_display_path(ancestors[i], abs_root, allocator)
+			gitignore_load_file(&m, ancestors[i], "", anc_prefix, allocator)
 		}
 	}
 	gitignore_load_dir(&m, root, "", allocator)
@@ -312,11 +315,11 @@ gitignore_load_dir :: proc(m: ^Gitignore_Matcher, dir_path: string, base_rel: st
 		return
 	}
 	m.loaded_dirs[base_rel] = true
-	gitignore_load_file(m, dir_path, base_rel, allocator)
+	gitignore_load_file(m, dir_path, base_rel, "", allocator)
 }
 
 @(private = "file")
-gitignore_load_file :: proc(m: ^Gitignore_Matcher, dir_path: string, base_rel: string, allocator := context.temp_allocator) {
+gitignore_load_file :: proc(m: ^Gitignore_Matcher, dir_path: string, base_rel: string, ancestor_prefix := "", allocator := context.temp_allocator) {
 	gi_path, jerr := filepath.join({dir_path, ".gitignore"}, allocator)
 	if jerr != nil {
 		return
@@ -354,11 +357,12 @@ gitignore_load_file :: proc(m: ^Gitignore_Matcher, dir_path: string, base_rel: s
 		}
 		has_slash := anchored || strings.index_byte(line, '/') >= 0
 		append(&m.rules, Gitignore_Rule{
-			pattern   = strings.clone(line, allocator),
-			negated   = negated,
-			dir_only  = dir_only,
-			has_slash = has_slash,
-			base_rel  = base_rel,
+			pattern         = strings.clone(line, allocator),
+			negated         = negated,
+			dir_only        = dir_only,
+			has_slash       = has_slash,
+			base_rel        = base_rel,
+			ancestor_prefix = ancestor_prefix,
 		})
 	}
 }
@@ -374,7 +378,9 @@ gitignore_is_ignored :: proc(m: ^Gitignore_Matcher, rel_path: string, is_dir: bo
 			continue
 		}
 		sub_rel := rel_path
-		if len(rule.base_rel) > 0 {
+		if len(rule.ancestor_prefix) > 0 {
+			sub_rel = fmt.tprintf("%s/%s", rule.ancestor_prefix, rel_path)
+		} else if len(rule.base_rel) > 0 {
 			prefix := fmt.tprintf("%s/", rule.base_rel)
 			if !strings.has_prefix(rel_path, prefix) {
 				continue
@@ -412,13 +418,18 @@ glob_match_bytes :: proc(pat, txt: []byte) -> bool {
 			if pi + 1 < len(pat) && pat[pi + 1] == '*' {
 				pi += 2
 				// Skip optional '/' after '**'
+				has_slash := false
 				if pi < len(pat) && pat[pi] == '/' {
 					pi += 1
+					has_slash = true
 				}
 				if pi == len(pat) {
 					return true
 				}
 				for k := ti; k <= len(txt); k += 1 {
+					if has_slash && k > ti && txt[k - 1] != '/' {
+						continue
+					}
 					if glob_match_bytes(pat[pi:], txt[k:]) {
 						return true
 					}
@@ -666,9 +677,21 @@ split_path_line_selector :: proc(raw_path: string, allocator := context.temp_all
 }
 
 @(private = "file")
+utf8_truncate_bytes :: proc(s: string, max_bytes: int) -> string {
+	if len(s) <= max_bytes {
+		return s
+	}
+	end := max_bytes
+	for end > 0 && (s[end] & 0xC0) == 0x80 {
+		end -= 1
+	}
+	return s[:end]
+}
+
+@(private = "file")
 read_format_line :: proc(line: string, is_raw: bool) -> string {
 	if !is_raw && len(line) > DEFAULT_READ_MAX_COLUMNS {
-		return fmt.tprintf("%s...", line[:DEFAULT_READ_MAX_COLUMNS])
+		return fmt.tprintf("%s...", utf8_truncate_bytes(line, DEFAULT_READ_MAX_COLUMNS))
 	}
 	return line
 }
@@ -746,6 +769,9 @@ tool_read :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 	}
 
 	raw_path := args.path
+	if len(strings.trim_space(raw_path)) == 0 {
+		return strings.clone("read requires a non-empty path", allocator), true
+	}
 	target_path := resolve_tool_path(raw_path, context.temp_allocator)
 	specs: []Line_Range_Spec
 	is_raw := false
@@ -794,11 +820,12 @@ tool_read :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 
 	b := strings.builder_make(allocator)
 	emit_read_line := proc(b: ^strings.Builder, line_num: int, raw_line: string, is_raw: bool, hashline: bool) {
-		line := read_format_line(strings.trim_suffix(raw_line, "\r"), is_raw)
+		untruncated := strings.trim_suffix(raw_line, "\r")
+		line := read_format_line(untruncated, is_raw)
 		if is_raw {
 			fmt.sbprintf(b, "%s\n", line)
 		} else if hashline {
-			h := line_content_hash(line, context.temp_allocator)
+			h := line_content_hash(untruncated, context.temp_allocator)
 			fmt.sbprintf(b, "%d:%s|%s\n", line_num, h, line)
 		} else {
 			fmt.sbprintf(b, "%d: %s\n", line_num, line)
@@ -893,6 +920,9 @@ tool_write :: proc(args_json: string, allocator: runtime.Allocator) -> (string, 
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid write arguments: %v", err, allocator = allocator), true
 	}
+	if len(strings.trim_space(args.path)) == 0 {
+		return strings.clone("write requires a non-empty path", allocator), true
+	}
 	target_path := resolve_tool_path(args.path, context.temp_allocator)
 	dir := filepath.dir(target_path)
 	if len(dir) > 0 && dir != "." {
@@ -923,7 +953,7 @@ find_closest_line_hint :: proc(content, needle: string, allocator := context.tem
 		if strings.contains(ln, trimmed_needle) {
 			preview := strings.trim_space(ln)
 			if len(preview) > 100 {
-				preview = fmt.tprintf("%s...", preview[:100])
+				preview = fmt.tprintf("%s...", utf8_truncate_bytes(preview, 100))
 			}
 			return fmt.aprintf(" (closest match at line %d: %q — check indentation/whitespace)", idx + 1, preview, allocator = allocator)
 		}
@@ -980,6 +1010,9 @@ tool_edit :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 	}
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid edit arguments: %v", err, allocator = allocator), true
+	}
+	if len(strings.trim_space(args.path)) == 0 {
+		return strings.clone("edit requires a non-empty path", allocator), true
 	}
 	target_path := resolve_tool_path(args.path, context.temp_allocator)
 	data, rerr := os.read_entire_file(target_path, context.temp_allocator)
@@ -1168,6 +1201,13 @@ tool_list_dir :: proc(args_json: string, allocator: runtime.Allocator) -> (strin
 	truncated := false
 
 	if args.recursive {
+		info, serr := os.stat(root, context.temp_allocator)
+		if serr != nil {
+			return fmt.aprintf("failed to list directory %s: %v", root, serr, allocator = allocator), true
+		}
+		if info.type != .Directory {
+			return fmt.aprintf("failed to list directory %s: not a directory", root, allocator = allocator), true
+		}
 		abs_root := root
 		if !filepath.is_abs(abs_root) {
 			if a, aerr := filepath.abs(abs_root, context.temp_allocator); aerr == nil {
@@ -1227,8 +1267,12 @@ tool_find_files :: proc(args_json: string, allocator: runtime.Allocator) -> (str
 	root := resolve_tool_path(args.path, context.temp_allocator)
 	limit := args.limit if args.limit > 0 else DEFAULT_FIND_LIMIT
 
-	if !os.exists(root) {
-		return fmt.aprintf("path not found: %s", root, allocator = allocator), true
+	info, serr := os.stat(root, context.temp_allocator)
+	if serr != nil {
+		return fmt.aprintf("path not found: %s (%v)", root, serr, allocator = allocator), true
+	}
+	if info.type != .Directory {
+		return fmt.aprintf("path is not a directory: %s", root, allocator = allocator), true
 	}
 
 	results := make([dynamic]string, 0, min(limit, 64), context.temp_allocator)
@@ -1582,6 +1626,20 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 							}
 						}
 						base_disp := normalize_slashes(clean_raw if len(clean_raw) > 0 else alt_root, context.temp_allocator)
+						alt_base := filepath.base(alt_root)
+						alt_excluded := false
+						for ex in exclusions {
+							if strings.has_suffix(ex, "/") {
+								continue
+							}
+							if matches_file_pattern(ex, base_disp, alt_base) {
+								alt_excluded = true
+								break
+							}
+						}
+						if alt_excluded {
+							continue
+						}
 						for sp in specs {
 							key := fmt.tprintf("%s:%d-%d", abs_alt, sp.start, sp.end)
 							if seen_paths[key] {
@@ -1600,6 +1658,21 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 			return fmt.aprintf("path not found: %s (%v)", root, serr, allocator = allocator), true
 		}
 		if info.type != .Directory {
+			disp := normalize_slashes(raw_t if len(raw_t) > 0 else root, context.temp_allocator)
+			file_base := filepath.base(root)
+			file_excluded := false
+			for ex in exclusions {
+				if strings.has_suffix(ex, "/") {
+					continue
+				}
+				if matches_file_pattern(ex, disp, file_base) {
+					file_excluded = true
+					break
+				}
+			}
+			if file_excluded {
+				continue
+			}
 			abs_file := root
 			if !filepath.is_abs(abs_file) {
 				if a, aerr := filepath.abs(abs_file, context.temp_allocator); aerr == nil {
@@ -1611,7 +1684,6 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 				continue
 			}
 			seen_paths[key] = true
-			disp := normalize_slashes(raw_t if len(raw_t) > 0 else root, context.temp_allocator)
 			append(&entries, Grep_File_Entry{fullpath = root, display = disp})
 		} else {
 			any_dir = true
@@ -1674,7 +1746,13 @@ tool_grep :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 				if excluded {
 					continue
 				}
-				key := fmt.tprintf("%s:0-0", finfo.fullpath)
+				abs_walk_file := finfo.fullpath
+				if !filepath.is_abs(abs_walk_file) {
+					if a, aerr := filepath.abs(abs_walk_file, context.temp_allocator); aerr == nil {
+						abs_walk_file = a
+					}
+				}
+				key := fmt.tprintf("%s:0-0", abs_walk_file)
 				if seen_paths[key] {
 					continue
 				}
@@ -1848,6 +1926,9 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid bash arguments: %v", err, allocator = allocator), true
 	}
+	if len(strings.trim_space(args.command)) == 0 {
+		return strings.clone("bash requires a non-empty command", allocator), true
+	}
 	req_timeout := args.timeout if args.timeout > 0 else args.timeout_secs
 	timeout_secs := req_timeout if req_timeout > 0 else DEFAULT_BASH_TIMEOUT_SECS
 	if timeout_secs > MAX_BASH_TIMEOUT_SECS {
@@ -1924,11 +2005,14 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 					ui_tool_live_update(g_tool_active_app, string(tail_src))
 				}
 			}
-			is_cancelled := g_tool_active_app.cancel || (g_tool_active_app.parent_app != nil && g_tool_active_app.parent_app.cancel)
+			is_cancelled := sync.atomic_load_explicit(&g_tool_active_app.cancel, .Relaxed) ||
+				(g_tool_active_app.parent_app != nil && sync.atomic_load_explicit(&g_tool_active_app.parent_app.cancel, .Relaxed))
 			if is_cancelled {
 				cancelled = true
 				platform_shell_kill(&sp)
 				state, _ = os.process_wait(sp.proc_handle, timeout = 2 * time.Second)
+				for drain_pipe_available(stdout_r, &stdout_b, buf[:], &stdout_done) {}
+				for drain_pipe_available(stderr_r, &stderr_b, buf[:], &stderr_done) {}
 				exited = true
 				break
 			}

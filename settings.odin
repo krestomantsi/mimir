@@ -176,11 +176,18 @@ atomic_write_file :: proc(path: string, data: []byte, perm: os.Permissions = {.R
 		return werr
 	}
 	if rerr := os.rename(tmp_path, path); rerr != nil {
-		// On Windows, rename fails if target exists; fall back to remove + rename.
+		// On Windows, rename fails if target exists; move original to a backup first so we never lose it.
 		when ODIN_OS == .Windows {
-			_ = os.remove(path)
+			bak_path := fmt.tprintf("%s.bak.%d", path, os.get_pid())
+			moved_orig := os.rename(path, bak_path) == nil
 			if rerr2 := os.rename(tmp_path, path); rerr2 == nil {
+				if moved_orig {
+					_ = os.remove(bak_path)
+				}
 				return nil
+			}
+			if moved_orig {
+				_ = os.rename(bak_path, path)
 			}
 		}
 		_ = os.remove(tmp_path)

@@ -1541,3 +1541,538 @@ test_ui_visual_helpers :: proc(t: ^testing.T) {
 	_, ok_def := theme_apply("default")
 	testing.expect(t, ok_def && ANSI_MUTED == ANSI_DEFAULT_MUTED)
 }
+
+@(test)
+test_tool_bugfixes :: proc(t: ^testing.T) {
+	// 1. Glob '**/' must respect segment boundaries.
+	testing.expect(t, !glob_match("**/foo", "barfoo"))
+	testing.expect(t, !glob_match("a/**/b", "a/xb"))
+	testing.expect(t, glob_match("a/**/b", "a/b"))
+	testing.expect(t, glob_match("a/**/b", "a/x/b"))
+	testing.expect(t, glob_match("**/foo", "foo"))
+	testing.expect(t, glob_match("**/foo", "x/y/foo"))
+
+	tmp_dir, err := os.make_directory_temp("", "mimir_bugfix_test_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+
+	// 2. Empty path rejected by read, write, edit.
+	_, r_err := dispatch_tool(tools, Tool_Call{name = "read", arguments = `{}`}, context.temp_allocator)
+	testing.expect(t, r_err, "read should reject empty path")
+	_, w_err := dispatch_tool(tools, Tool_Call{name = "write", arguments = `{"content":"x"}`}, context.temp_allocator)
+	testing.expect(t, w_err, "write should reject empty path")
+	_, e_err := dispatch_tool(tools, Tool_Call{name = "edit", arguments = `{"old_text":"a","new_text":"b"}`}, context.temp_allocator)
+	testing.expect(t, e_err, "edit should reject empty path")
+
+	// 3. Hashline read + edit on a line longer than DEFAULT_READ_MAX_COLUMNS, plus UTF-8 truncation safety.
+	long_file, _ := filepath.join({tmp_dir, "long.txt"}, context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< 300 {
+		strings.write_string(&b, "éé") // 4 bytes per iteration -> 1200 bytes > DEFAULT_READ_MAX_COLUMNS (768)
+	}
+	strings.write_string(&b, "\nsecond line\n")
+	_ = os.write_entire_file(long_file, transmute([]byte)strings.to_string(b))
+
+	Read_Hash_Args :: struct {
+		path:     string `json:"path"`,
+		hashline: bool   `json:"hashline"`,
+	}
+	read_out, read_is_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "read", arguments = to_json(Read_Hash_Args{path = long_file, hashline = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !read_is_err, read_out)
+	testing.expect(t, utf8.valid_string(read_out), "truncated read output must be valid UTF-8")
+	// Parse "1:<hash>|..."
+	bar_idx := strings.index_byte(read_out, '|')
+	colon_idx := strings.index_byte(read_out, ':')
+	testing.expect(t, colon_idx > 0 && bar_idx > colon_idx, read_out)
+	line1_hash := read_out[colon_idx + 1:bar_idx]
+
+	Edit_Hash_Args :: struct {
+		path:       string `json:"path"`,
+		start_line: int    `json:"start_line"`,
+		start_hash: string `json:"start_hash"`,
+		new_text:   string `json:"new_text"`,
+	}
+	edit_out, edit_is_err := dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "edit",
+			arguments = to_json(Edit_Hash_Args{
+				path       = long_file,
+				start_line = 1,
+				start_hash = line1_hash,
+				new_text   = "replaced long line",
+			}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !edit_is_err, edit_out)
+
+	// 4. list_dir(recursive=true) and find_files error on missing path and regular file.
+	missing_path, _ := filepath.join({tmp_dir, "does_not_exist"}, context.temp_allocator)
+	List_Rec_Args :: struct {
+		path:      string `json:"path"`,
+		recursive: bool   `json:"recursive"`,
+	}
+	_, l_miss_err := dispatch_tool(tools, Tool_Call{name = "list_dir", arguments = to_json(List_Rec_Args{path = missing_path, recursive = true})}, context.temp_allocator)
+	testing.expect(t, l_miss_err, "list_dir recursive should error on missing path")
+	_, l_file_err := dispatch_tool(tools, Tool_Call{name = "list_dir", arguments = to_json(List_Rec_Args{path = long_file, recursive = true})}, context.temp_allocator)
+	testing.expect(t, l_file_err, "list_dir recursive should error on regular file")
+
+	Find_Path_Args :: struct {
+		path: string `json:"path"`,
+	}
+	_, f_file_err := dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Path_Args{path = long_file})}, context.temp_allocator)
+	testing.expect(t, f_file_err, "find_files should error on regular file")
+
+	// 5. Ancestor .gitignore handling when find_files is rooted in a subdirectory.
+	repo_dir, _ := filepath.join({tmp_dir, "repo"}, context.temp_allocator)
+	repo_git, _ := filepath.join({repo_dir, ".git"}, context.temp_allocator)
+	sub_dir, _ := filepath.join({repo_dir, "sub"}, context.temp_allocator)
+	sub_build, _ := filepath.join({sub_dir, "build"}, context.temp_allocator)
+	_ = os.make_directory_all(repo_git)
+	_ = os.make_directory_all(sub_build)
+	gi_path, _ := filepath.join({repo_dir, ".gitignore"}, context.temp_allocator)
+	_ = os.write_entire_file(gi_path, transmute([]byte)string("/build\nsub/secret.txt\n"))
+	keep_f, _ := filepath.join({sub_build, "keep.txt"}, context.temp_allocator)
+	secret_f, _ := filepath.join({sub_dir, "secret.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(keep_f, transmute([]byte)string("ok\n"))
+	_ = os.write_entire_file(secret_f, transmute([]byte)string("secret\n"))
+
+	find_out, find_err := dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Path_Args{path = sub_dir})}, context.temp_allocator)
+	testing.expect(t, !find_err, find_out)
+	testing.expect(t, strings.contains(find_out, "build/keep.txt"), find_out)
+	testing.expect(t, !strings.contains(find_out, "secret.txt"), find_out)
+
+	// 6. grep deduplication (explicit file + directory) and !glob exclusion on explicit file.
+	Grep_Fix_Args :: struct {
+		path:    string `json:"path"`,
+		pattern: string `json:"pattern"`,
+	}
+	grep_dedup_out, grep_dedup_err := dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "grep",
+			arguments = to_json(Grep_Fix_Args{
+				path    = fmt.tprintf("%s;%s", long_file, tmp_dir),
+				pattern = "second line",
+			}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !grep_dedup_err, grep_dedup_out)
+	testing.expect_value(t, strings.count(grep_dedup_out, "2:second line"), 1)
+
+	grep_excl_out, grep_excl_err := dispatch_tool(
+		tools,
+		Tool_Call{
+			name      = "grep",
+			arguments = to_json(Grep_Fix_Args{
+				path    = fmt.tprintf("%s;!*.txt", long_file),
+				pattern = "second line",
+			}),
+		},
+		context.temp_allocator,
+	)
+	testing.expect(t, !grep_excl_err, grep_excl_out)
+	testing.expect(t, !strings.contains(grep_excl_out, "second line"), grep_excl_out)
+}
+
+@(test)
+test_tool_read_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_read_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	Read_Args :: struct {
+		path:     string `json:"path"`,
+		offset:   int    `json:"offset,omitempty"`,
+		limit:    int    `json:"limit,omitempty"`,
+		hashline: bool   `json:"hashline,omitempty"`,
+	}
+
+	// 10-line file for inline selector tests
+	f10, _ := filepath.join({tmp_dir, "ten.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f10, transmute([]byte)string("L1\nL2\nL3\nL4\nL5\nL6\nL7\nL8\nL9\nL10\n"))
+
+	// Single non-raw range expands by 1 before and 3 after: 5-6 -> 4-9
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fmt.tprintf("%s:5-6", f10)})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "4: L4") && strings.contains(out, "9: L9"), out)
+	testing.expect(t, !strings.contains(out, "3: L3") && !strings.contains(out, "10: L10"), out)
+
+	// :raw suppresses line numbers and context expansion
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fmt.tprintf("%s:5-6:raw", f10)})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "L5\nL6\n")
+
+	// Comma-separated ranges
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fmt.tprintf("%s:2-2,9-10", f10)})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2: L2") && strings.contains(out, "9: L9") && strings.contains(out, "10: L10"), out)
+	testing.expect(t, !strings.contains(out, "5: L5"), out)
+
+	// Tail selector :-3
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fmt.tprintf("%s:-3", f10)})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "8: L8") && strings.contains(out, "10: L10"), out)
+	testing.expect(t, !strings.contains(out, "7: L7"), out)
+
+	// start+count selector :5+2
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fmt.tprintf("%s:5+2:raw", f10)})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "L5\nL6\n")
+
+	// Empty file
+	fempty, _ := filepath.join({tmp_dir, "empty.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(fempty, []byte{})
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fempty})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "[empty file:"), out)
+
+	// Binary file rejected
+	fbin, _ := filepath.join({tmp_dir, "bin.dat"}, context.temp_allocator)
+	_ = os.write_entire_file(fbin, []byte{0x00, 0x01, 0x02, 0x03})
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fbin})}, context.temp_allocator)
+	testing.expect(t, is_err, "binary file should error")
+
+	// Bare read caps at DEFAULT_READ_LINES (300)
+	fbig, _ := filepath.join({tmp_dir, "big.txt"}, context.temp_allocator)
+	bb := strings.builder_make(context.temp_allocator)
+	for i in 1 ..= 320 {
+		fmt.sbprintf(&bb, "line %d\n", i)
+	}
+	_ = os.write_entire_file(fbig, transmute([]byte)strings.to_string(bb))
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = fbig})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "300: line 300"), out)
+	testing.expect(t, !strings.contains(out, "301: line 301"), out)
+	testing.expect(t, strings.contains(out, "of 320"), out)
+
+	// Directory read returns 2-level tree and caps children at 12
+	sub_dir, _ := filepath.join({tmp_dir, "many"}, context.temp_allocator)
+	_ = os.make_directory_all(sub_dir)
+	for i in 1 ..= 15 {
+		p, _ := filepath.join({sub_dir, fmt.tprintf("f%02d.txt", i)}, context.temp_allocator)
+		_ = os.write_entire_file(p, transmute([]byte)string("x\n"))
+	}
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = to_json(Read_Args{path = tmp_dir})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "many/"), out)
+	testing.expect(t, strings.contains(out, "f01.txt"), out)
+	testing.expect(t, strings.contains(out, "... (3 more)"), out)
+
+	// Invalid JSON
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "read", arguments = "{bad json"}, context.temp_allocator)
+	testing.expect(t, is_err, "invalid JSON should error")
+}
+
+@(test)
+test_tool_write_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_write_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	Write_Args :: struct {
+		path:    string `json:"path"`,
+		content: string `json:"content"`,
+	}
+
+	// Creates nested parent directories automatically
+	nested, _ := filepath.join({tmp_dir, "a", "b", "c.txt"}, context.temp_allocator)
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "write", arguments = to_json(Write_Args{path = nested, content = "hello\n"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	data, rerr := os.read_entire_file(nested, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect_value(t, string(data), "hello\n")
+
+	// Overwrites existing file atomically
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "write", arguments = to_json(Write_Args{path = nested, content = "updated"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	data, rerr = os.read_entire_file(nested, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect_value(t, string(data), "updated")
+
+	// Writes empty file cleanly
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "write", arguments = to_json(Write_Args{path = nested, content = ""})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	data, rerr = os.read_entire_file(nested, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect_value(t, len(data), 0)
+
+	// Invalid JSON
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "write", arguments = "{bad"}, context.temp_allocator)
+	testing.expect(t, is_err)
+}
+
+@(test)
+test_tool_edit_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_edit_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	Edit_Args :: struct {
+		path:        string `json:"path"`,
+		old_text:    string `json:"old_text,omitempty"`,
+		new_text:    string `json:"new_text"`,
+		replace_all: bool   `json:"replace_all,omitempty"`,
+		start_line:  int    `json:"start_line,omitempty"`,
+		start_hash:  string `json:"start_hash,omitempty"`,
+		end_line:    int    `json:"end_line,omitempty"`,
+		end_hash:    string `json:"end_hash,omitempty"`,
+	}
+
+	f, _ := filepath.join({tmp_dir, "code.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f, transmute([]byte)string("foo = 1\nbar = 2\nfoo = 3\n"))
+
+	// Ambiguous match fails without replace_all
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = f, old_text = "foo", new_text = "baz"})}, context.temp_allocator)
+	testing.expect(t, is_err, "ambiguous edit should fail without replace_all")
+
+	// replace_all=true replaces all occurrences
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = f, old_text = "foo", new_text = "baz", replace_all = true})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	data, _ := os.read_entire_file(f, context.temp_allocator)
+	testing.expect_value(t, string(data), "baz = 1\nbar = 2\nbaz = 3\n")
+
+	// Missing old_text returns error with closest-line hint
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = f, old_text = "bar = 2\nWRONG", new_text = "x"})}, context.temp_allocator)
+	testing.expect(t, is_err)
+	testing.expect(t, strings.contains(out, "closest match at line 2"), out)
+
+	// Hashline multi-line range replacement preserving CRLF
+	fcrlf, _ := filepath.join({tmp_dir, "crlf.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(fcrlf, transmute([]byte)string("one\r\ntwo\r\nthree\r\nfour\r\n"))
+	h2 := line_content_hash("two", context.temp_allocator)
+	h3 := line_content_hash("three", context.temp_allocator)
+
+	// Stale start_hash rejected
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = fcrlf, start_line = 2, start_hash = "0000", new_text = "x"})}, context.temp_allocator)
+	testing.expect(t, is_err && strings.contains(out, "stale anchor"), out)
+
+	// Stale end_hash rejected
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = fcrlf, start_line = 2, start_hash = h2, end_line = 3, end_hash = "0000", new_text = "x"})}, context.temp_allocator)
+	testing.expect(t, is_err && strings.contains(out, "stale anchor"), out)
+
+	// Out-of-bounds range rejected
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = fcrlf, start_line = 99, start_hash = h2, new_text = "x"})}, context.temp_allocator)
+	testing.expect(t, is_err && strings.contains(out, "out of bounds"), out)
+
+	// Valid multi-line hashline replacement preserves CRLF
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "edit", arguments = to_json(Edit_Args{path = fcrlf, start_line = 2, start_hash = h2, end_line = 3, end_hash = h3, new_text = "TWO_THREE"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	data, _ = os.read_entire_file(fcrlf, context.temp_allocator)
+	testing.expect_value(t, string(data), "one\r\nTWO_THREE\r\nfour\r\n")
+}
+
+@(test)
+test_tool_list_dir_and_find_files_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_list_find_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	List_Args :: struct {
+		path:      string `json:"path"`,
+		recursive: bool   `json:"recursive,omitempty"`,
+		max_depth: int    `json:"max_depth,omitempty"`,
+		limit:     int    `json:"limit,omitempty"`,
+	}
+	Find_Args :: struct {
+		path:    string `json:"path"`,
+		pattern: string `json:"pattern,omitempty"`,
+		limit:   int    `json:"limit,omitempty"`,
+	}
+
+	// Empty directory
+	empty_dir, _ := filepath.join({tmp_dir, "empty"}, context.temp_allocator)
+	_ = os.make_directory_all(empty_dir)
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "list_dir", arguments = to_json(List_Args{path = empty_dir})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "(empty directory)")
+
+	// Nested hierarchy for max_depth and limit
+	d1, _ := filepath.join({tmp_dir, "d1"}, context.temp_allocator)
+	d2, _ := filepath.join({d1, "d2"}, context.temp_allocator)
+	_ = os.make_directory_all(d2)
+	f_top, _ := filepath.join({tmp_dir, "a.txt"}, context.temp_allocator)
+	f_mid, _ := filepath.join({d1, "b.txt"}, context.temp_allocator)
+	f_deep, _ := filepath.join({d2, "c.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f_top, transmute([]byte)string("1"))
+	_ = os.write_entire_file(f_mid, transmute([]byte)string("2"))
+	_ = os.write_entire_file(f_deep, transmute([]byte)string("3"))
+
+	// max_depth=2 shows d1/ and d1/b.txt and d1/d2/, but not d1/d2/c.txt
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "list_dir", arguments = to_json(List_Args{path = tmp_dir, recursive = true, max_depth = 2})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "d1/b.txt"), out)
+	testing.expect(t, !strings.contains(out, "d1/d2/c.txt"), out)
+
+	// limit truncation
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "list_dir", arguments = to_json(List_Args{path = tmp_dir, recursive = true, limit = 2})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "truncated at 2 entries"), out)
+
+	// find_files default pattern finds all files
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Args{path = tmp_dir})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "a.txt") && strings.contains(out, "d1/b.txt") && strings.contains(out, "d1/d2/c.txt"), out)
+
+	// find_files no matches
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Args{path = tmp_dir, pattern = "*.rs"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "(no matching files)")
+
+	// find_files limit truncation
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "find_files", arguments = to_json(Find_Args{path = tmp_dir, limit = 1})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "truncated at 1 files"), out)
+}
+
+@(test)
+test_tool_grep_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_grep_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	Grep_Args :: struct {
+		path:       string `json:"path,omitempty"`,
+		pattern:    string `json:"pattern"`,
+		literal:    bool   `json:"literal,omitempty"`,
+		regex:      ^bool  `json:"regex,omitempty"`,
+		ctx:        int    `json:"context,omitempty"`,
+		files_only: bool   `json:"files_only,omitempty"`,
+		skip:       int    `json:"skip,omitempty"`,
+	}
+
+	f, _ := filepath.join({tmp_dir, "sample.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(f, transmute([]byte)string("ctx_before\nval = a[0]+(b)\nctx_after\nother\nval = a[0]+(b)\n"))
+
+	// Literal mode matches regex metacharacters verbatim + context lines
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = f, pattern = "a[0]+(b)", literal = true, ctx = 1})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "1-ctx_before"), out)
+	testing.expect(t, strings.contains(out, "2:val = a[0]+(b)"), out)
+	testing.expect(t, strings.contains(out, "3-ctx_after"), out)
+
+	// Range-scoped grep file:1-3 only matches line 2, not line 5
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = fmt.tprintf("%s:1-3", f), pattern = "a[0]+(b)", literal = true})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "2:val = a[0]+(b)"), out)
+	testing.expect(t, !strings.contains(out, "5:val = a[0]+(b)"), out)
+
+	// Empty pattern rejected
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = f, pattern = ""})}, context.temp_allocator)
+	testing.expect(t, is_err, "empty pattern should error")
+
+	// Explicit invalid regex rejected
+	explicit_true := true
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = f, pattern = "[unclosed", regex = &explicit_true})}, context.temp_allocator)
+	testing.expect(t, is_err, "explicit invalid regex should error")
+
+	// No matches returns (no matches)
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = f, pattern = "ZZZ_NOT_FOUND"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect_value(t, out, "(no matches)")
+
+	// Pagination across >20 files + files_only
+	page_dir, _ := filepath.join({tmp_dir, "pages"}, context.temp_allocator)
+	_ = os.make_directory_all(page_dir)
+	for i in 1 ..= 23 {
+		pf, _ := filepath.join({page_dir, fmt.tprintf("p%02d.txt", i)}, context.temp_allocator)
+		_ = os.write_entire_file(pf, transmute([]byte)string("needle\n"))
+	}
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = page_dir, pattern = "needle"})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "p01.txt") && strings.contains(out, "p20.txt"), out)
+	testing.expect(t, !strings.contains(out, "p21.txt"), out)
+	testing.expect(t, strings.contains(out, "skip=20"), out)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = page_dir, pattern = "needle", skip = 20})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "p21.txt") && strings.contains(out, "p23.txt"), out)
+	testing.expect(t, !strings.contains(out, "p01.txt"), out)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "grep", arguments = to_json(Grep_Args{path = page_dir, pattern = "needle", files_only = true})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "p01.txt") && !strings.contains(out, "1:needle"), out)
+}
+
+@(test)
+test_tool_bash_behaviors :: proc(t: ^testing.T) {
+	tmp_dir, err := os.make_directory_temp("", "mimir_bash_beh_*", context.temp_allocator)
+	testing.expect(t, err == nil, "failed to create temp dir")
+	defer _ = os.remove_all(tmp_dir)
+
+	tools := default_tools()
+	Bash_Args :: struct {
+		command: string `json:"command"`,
+		cwd:     string `json:"cwd,omitempty"`,
+		timeout: int    `json:"timeout,omitempty"`,
+	}
+
+	// Empty command rejected
+	_, is_err := dispatch_tool(tools, Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "   "})}, context.temp_allocator)
+	testing.expect(t, is_err, "empty bash command should error")
+
+	// Non-zero exit code reports error + stderr
+	out, is_err2 := dispatch_tool(tools, Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "echo err_msg >&2; exit 7"})}, context.temp_allocator)
+	testing.expect(t, is_err2, "non-zero exit should set is_error")
+	testing.expect(t, strings.contains(out, "err_msg") && strings.contains(out, "7"), out)
+
+	// cwd parameter runs command inside target directory
+	marker, _ := filepath.join({tmp_dir, "marker_file.txt"}, context.temp_allocator)
+	_ = os.write_entire_file(marker, transmute([]byte)string("ok"))
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "ls marker_file.txt", cwd = tmp_dir})}, context.temp_allocator)
+	testing.expect(t, !is_err, out)
+	testing.expect(t, strings.contains(out, "marker_file.txt"), out)
+
+	// Pre-cancelled parent App cancels child bash promptly
+	parent_app: App
+	parent_app.cancel = true
+	child_app: App
+	child_app.parent_app = &parent_app
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "bash", arguments = to_json(Bash_Args{command = "sleep 5"})}, context.temp_allocator, app = &child_app)
+	testing.expect(t, is_err, "cancelled bash should return error")
+	testing.expect(t, strings.contains(out, "cancelled"), out)
+}
+
+@(test)
+test_tool_subagent_and_dispatch_behaviors :: proc(t: ^testing.T) {
+	tools := default_tools()
+
+	// Unknown tool name
+	out, is_err := dispatch_tool(tools, Tool_Call{name = "nonexistent_tool", arguments = "{}"}, context.temp_allocator)
+	testing.expect(t, is_err)
+	testing.expect(t, strings.contains(out, "unknown tool: nonexistent_tool"), out)
+
+	// tool_subagent validation errors
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = "{bad"}, context.temp_allocator)
+	testing.expect(t, is_err, "invalid JSON should error")
+
+	app: App
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":""}`}, context.temp_allocator, app = &app)
+	testing.expect(t, is_err, "empty prompt should error")
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"check","mode":"invalid"}`}, context.temp_allocator, app = &app)
+	testing.expect(t, is_err && strings.contains(out, "invalid subagent mode"), out)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagent", arguments = `{"prompt":"check","mode":"explore"}`}, context.temp_allocator, app = &app)
+	testing.expect(t, is_err && strings.contains(out, "not authenticated"), out)
+
+	// tool_subagents validation errors
+	_, is_err = dispatch_tool(tools, Tool_Call{name = "subagents", arguments = "{bad"}, context.temp_allocator, app = &app)
+	testing.expect(t, is_err)
+
+	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagents", arguments = `{"tasks":[]}`}, context.temp_allocator, app = &app)
+	testing.expect(t, is_err, "empty tasks should error")
+}

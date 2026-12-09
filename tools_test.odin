@@ -2,6 +2,7 @@ package mimir
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:path/filepath"
 import "core:strings"
@@ -2075,4 +2076,41 @@ test_tool_subagent_and_dispatch_behaviors :: proc(t: ^testing.T) {
 
 	out, is_err = dispatch_tool(tools, Tool_Call{name = "subagents", arguments = `{"tasks":[]}`}, context.temp_allocator, app = &app)
 	testing.expect(t, is_err, "empty tasks should error")
+}
+
+@(test)
+test_session_repair_tool_turns :: proc(t: ^testing.T) {
+	app: App
+	mem.dynamic_arena_init(&app.session_arena)
+	defer mem.dynamic_arena_destroy(&app.session_arena)
+	alloc := app_session_allocator(&app)
+	app.turns = make([dynamic]Turn, 0, 8, alloc)
+
+	// 1. Orphan tool result at start, followed by user, assistant with 2 calls where only 1 has a result,
+	// plus an extra unmatched tool result, then another user turn.
+	append(&app.turns, Turn{role = .Tool_Result, call_id = "orphan_0", tool_name = "read", text = "stale"})
+	append(&app.turns, Turn{role = .User, text = "check files"})
+	calls := make([]Tool_Call, 2, alloc)
+	calls[0] = Tool_Call{id = "call_1", name = "read", arguments = `{"path":"a.odin"}`}
+	calls[1] = Tool_Call{id = "call_2", name = "grep", arguments = `{"pattern":"foo"}`}
+	append(&app.turns, Turn{role = .Assistant, tool_calls = calls})
+	append(&app.turns, Turn{role = .Tool_Result, call_id = "call_2", tool_name = "grep", text = "match"})
+	append(&app.turns, Turn{role = .Tool_Result, call_id = "call_extra", tool_name = "bash", text = "dup"})
+	append(&app.turns, Turn{role = .User, text = "continue"})
+
+	repaired := session_repair_tool_turns(&app)
+	testing.expect(t, repaired > 0, "expected repairs")
+	testing.expect_value(t, len(app.turns), 5)
+	testing.expect_value(t, app.turns[0].role, Role.User)
+	testing.expect_value(t, app.turns[1].role, Role.Assistant)
+	testing.expect_value(t, app.turns[2].role, Role.Tool_Result)
+	testing.expect_value(t, app.turns[2].call_id, "call_1")
+	testing.expect(t, app.turns[2].is_error, "missing call_1 result should be synthesized as error")
+	testing.expect_value(t, app.turns[3].role, Role.Tool_Result)
+	testing.expect_value(t, app.turns[3].call_id, "call_2")
+	testing.expect_value(t, app.turns[3].text, "match")
+	testing.expect_value(t, app.turns[4].role, Role.User)
+
+	// Calling again should be a no-op.
+	testing.expect_value(t, session_repair_tool_turns(&app), 0)
 }

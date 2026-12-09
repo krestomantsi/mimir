@@ -729,6 +729,9 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 	task_input_start(app)
 	defer task_input_end(&app.task_capture)
 
+	// Ensure no dangling tool_calls from an interrupted turn precede the new user turn.
+	session_repair_tool_turns(app)
+
 	// Pre-prompt auto-compaction check (matching pi's _prepareRun check).
 	_ = maybe_auto_compact(app, "threshold exceeded")
 

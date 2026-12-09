@@ -618,9 +618,10 @@ compaction_run :: proc(
 			calls = make([]Tool_Call, len(kt.tool_calls), context.temp_allocator)
 			for c, ci in kt.tool_calls {
 				calls[ci] = Tool_Call{
-					id        = strings.clone(c.id, context.temp_allocator),
-					name      = strings.clone(c.name, context.temp_allocator),
-					arguments = strings.clone(c.arguments, context.temp_allocator),
+					id          = strings.clone(c.id, context.temp_allocator),
+					name        = strings.clone(c.name, context.temp_allocator),
+					arguments   = strings.clone(c.arguments, context.temp_allocator),
+					thought_sig = strings.clone(c.thought_sig, context.temp_allocator),
 				}
 			}
 		}
@@ -652,9 +653,10 @@ compaction_run :: proc(
 			calls = make([]Tool_Call, len(st.tool_calls), alloc)
 			for c, ci in st.tool_calls {
 				calls[ci] = Tool_Call{
-					id        = strings.clone(c.id, alloc),
-					name      = strings.clone(c.name, alloc),
-					arguments = strings.clone(c.arguments, alloc),
+					id          = strings.clone(c.id, alloc),
+					name        = strings.clone(c.name, alloc),
+					arguments   = strings.clone(c.arguments, alloc),
+					thought_sig = strings.clone(c.thought_sig, alloc),
 				}
 			}
 		}

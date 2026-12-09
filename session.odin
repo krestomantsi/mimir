@@ -12,9 +12,10 @@ import "core:time"
 SESSION_SCHEMA_VERSION :: 1
 
 Session_Tool_Call :: struct {
-	id:        string `json:"id"`,
-	name:      string `json:"name"`,
-	arguments: string `json:"arguments"`,
+	id:          string `json:"id"`,
+	name:        string `json:"name"`,
+	arguments:   string `json:"arguments"`,
+	thought_sig: string `json:"thought_sig,omitempty"`,
 }
 
 Session_Turn :: struct {
@@ -156,9 +157,10 @@ session_save :: proc(app: ^App, explicit_id := "") -> (path: string, err_msg: st
 			calls = make([]Session_Tool_Call, len(t.tool_calls), context.temp_allocator)
 			for c, ci in t.tool_calls {
 				calls[ci] = Session_Tool_Call{
-					id        = c.id,
-					name      = c.name,
-					arguments = c.arguments,
+					id          = c.id,
+					name        = c.name,
+					arguments   = c.arguments,
+					thought_sig = c.thought_sig,
 				}
 			}
 		}
@@ -349,9 +351,10 @@ session_load :: proc(app: ^App, target := "last") -> (summary: Session_Summary, 
 			calls = make([]Tool_Call, len(st.tool_calls), alloc)
 			for sc, ci in st.tool_calls {
 				calls[ci] = Tool_Call{
-					id        = strings.clone(sc.id, alloc),
-					name      = strings.clone(sc.name, alloc),
-					arguments = strings.clone(sc.arguments, alloc),
+					id          = strings.clone(sc.id, alloc),
+					name        = strings.clone(sc.name, alloc),
+					arguments   = strings.clone(sc.arguments, alloc),
+					thought_sig = strings.clone(sc.thought_sig, alloc),
 				}
 			}
 		}
@@ -367,6 +370,7 @@ session_load :: proc(app: ^App, target := "last") -> (summary: Session_Summary, 
 		})
 	}
 
+	session_repair_tool_turns(app)
 	app.session_id = strings.clone(sf.id if len(sf.id) > 0 else session_generate_id(context.temp_allocator), context.allocator)
 	app.session_created_at = sf.created_at
 	if len(sf.model) > 0 {
@@ -397,6 +401,81 @@ session_load :: proc(app: ^App, target := "last") -> (summary: Session_Summary, 
 		total_cost_usd = app.stats.total_cost_usd,
 	}
 	return summary, ""
+}
+
+// Ensures every Assistant turn with tool_calls is immediately followed by 1-to-1 matching
+// Tool_Result turns, and drops any orphan Tool_Result turns. Prevents provider 400 errors
+// (e.g. Gemini's function response count mismatch) when restoring interrupted sessions.
+session_repair_tool_turns :: proc(app: ^App) -> (repaired_count: int) {
+	if len(app.turns) == 0 {
+		return 0
+	}
+	alloc := app_session_allocator(app)
+	repaired := make([dynamic]Turn, 0, len(app.turns), alloc)
+
+	i := 0
+	for i < len(app.turns) {
+		t := app.turns[i]
+		switch t.role {
+		case .User:
+			append(&repaired, t)
+			i += 1
+		case .Tool_Result:
+			// Orphan tool result without a preceding Assistant tool-call turn.
+			repaired_count += 1
+			i += 1
+		case .Assistant:
+			append(&repaired, t)
+			i += 1
+			if len(t.tool_calls) == 0 {
+				continue
+			}
+			run_start := i
+			for i < len(app.turns) && app.turns[i].role == .Tool_Result {
+				i += 1
+			}
+			results := app.turns[run_start:i]
+			used := make([]bool, len(results), context.temp_allocator)
+			matched_in_order := 0
+
+			for call in t.tool_calls {
+				found := -1
+				for r, ri in results {
+					if !used[ri] && r.call_id == call.id {
+						found = ri
+						break
+					}
+				}
+				if found >= 0 {
+					used[found] = true
+					if found != matched_in_order {
+						repaired_count += 1
+					}
+					matched_in_order += 1
+					append(&repaired, results[found])
+				} else {
+					repaired_count += 1
+					append(&repaired, Turn{
+						role      = .Tool_Result,
+						call_id   = strings.clone(call.id, alloc),
+						tool_name = strings.clone(call.name, alloc),
+						text      = strings.clone("(tool execution did not complete before session ended)", alloc),
+						is_error  = true,
+					})
+				}
+			}
+			for was_used in used {
+				if !was_used {
+					repaired_count += 1
+				}
+			}
+		}
+	}
+
+	if repaired_count > 0 {
+		app.turns = repaired
+	}
+	return repaired_count
 }
 
 print_sessions_table :: proc(items: []Session_Summary, filter_query := "", current_cwd := "", is_tty := false, active_id := "") {

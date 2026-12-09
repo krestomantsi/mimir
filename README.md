@@ -1,6 +1,6 @@
 # mimir
 
-Minimal, GitHub Copilot (and eventually more) coding agent harness written in [Odin](https://odin-lang.org/), using only Odin's `core:` standard library and `vendor:curl` (system `libcurl` for HTTPS/TLS).
+Minimal coding agent harness supporting GitHub Copilot, Google Gemini, Ollama (local/remote), and ABS SIERRA, written in [Odin](https://odin-lang.org/) using only Odin's `core:` standard library and `vendor:curl` (system `libcurl` for HTTPS/TLS).
 This was made because I needed a harness that was minimal, with no js dependencies/runtime so i can easily run it on my rasberry-pi. Also for fun.
 
 ## Installation
@@ -79,22 +79,32 @@ odin build . -out:mimir -o:speed
 
 Start an interactive session with `./mimir` (supports Tab autocomplete for `/` commands):
 
-### 1. Authenticate (OAuth Device Flow)
+### 1. Authenticate / Connect a Provider
 
 ```text
+# GitHub Copilot (OAuth device flow)
 /login
-# Or for GitHub Enterprise:
 /login --enterprise company.ghe.com
+
+# Google Gemini (or set GEMINI_API_KEY / GOOGLE_API_KEY)
+/login gemini --key <api-key>
+
+# Ollama (local or remote; defaults to http://127.0.0.1:11434)
+/login ollama
+/login ollama --url http://192.168.1.50:11434
+
+# ABS SIERRA (or set SIERRA_API_KEY)
+/login sierra --key <api-key>
 ```
 
-This runs the GitHub OAuth device flow, exchanges the GitHub token for a short-lived Copilot API token via `GET https://api.github.com/copilot_internal/v2/token`, and saves credentials to `~/.config/mimir/auth.json` (mode `0600`).
+Switch between configured providers at any time with `/provider [copilot|gemini|sierra|ollama]` or `--provider <name>`.
 
-Auth resolution order:
-1. `COPILOT_GITHUB_TOKEN` environment variable
-2. `~/.config/mimir/auth.json`
-3. `~/.pi/agent/auth.json` (fallback if already authenticated with `pi`)
+For GitHub Copilot, `/login` runs the GitHub OAuth device flow, exchanges the GitHub token for a short-lived Copilot API token via `GET https://api.github.com/copilot_internal/v2/token`, and refreshes it automatically when within 5 minutes of expiry. Credentials are saved to `~/.config/mimir/auth.json` (mode `0600`).
 
-Short-lived Copilot tokens are refreshed automatically when within 5 minutes of expiry.
+Auth resolution order (when `--provider` is not specified):
+1. `SIERRA_API_KEY` / `GEMINI_API_KEY` (or `GOOGLE_API_KEY`) / `COPILOT_GITHUB_TOKEN` environment variables
+2. `~/.config/mimir/auth.json` (uses its active `provider`)
+3. `~/.pi/agent/auth.json` (Copilot fallback if already authenticated with `pi`)
 
 ### 2. Fetch the Model Catalogue
 
@@ -102,21 +112,22 @@ Short-lived Copilot tokens are refreshed automatically when within 5 minutes of 
 /models
 ```
 
-Lists picker-enabled models for your subscription along with context limits, tool support, and supported endpoints (`/chat/completions`, `/responses`, `/v1/messages`).
+Lists models available to your active provider (including Copilot subscription models with context limits and supported endpoints, Gemini models, or Ollama models via `/api/tags` and `/api/show` `num_ctx`).
 
-### 3. Configure and Save Settings
+### 3. Configure, Theme, and Save Settings
 
-In an interactive session, change the active model or thinking mode and persist the current options:
+In an interactive session, change the active model, thinking mode, or color theme and persist the current options:
 
 ```text
 /model gpt-5.3-codex
 /think high
+/theme rose-pine
 /save-settings
 ```
 
-Settings are saved to `~/.config/mimir/settings.json` and loaded automatically on startup. The file includes the model, thinking level, API mode, system prompt, max turns, timeout, and whether coding tools are enabled. CLI flags still override their corresponding saved values.
+Settings are saved to `~/.config/mimir/settings.json` and loaded automatically on startup. The file includes the provider, model, thinking level, color theme, API mode, system prompt, max turns, request/idle timeouts, compaction settings, and whether coding tools are enabled. CLI flags still override their corresponding saved values.
 
-Other interactive commands: `/settings`, `/system-prompt`, `/sessions`, `/save [id]`, `/restore [id|#|last]`, `/compact [instructions|on|off]`, `/queue [clear]`, `/clear`, `/help`, `/quit`.
+Other interactive commands: `/provider`, `/theme`, `/settings`, `/system-prompt`, `/sessions [query]`, `/save [id]`, `/restore [id|#|last]`, `/fork [turn#] [id]`, `/rewind [turn#]`, `/export [path.md|path.html]`, `/subagent`, `/parallel`, `/compact [instructions]`, `/queue [clear]`, `/clear`, `/help`, `/quit`.
 
 ## Benchmark Comparison
 
@@ -135,13 +146,15 @@ Measured on Linux (x86-64) running the same tool-use task across `mimir`, `pi` (
 ## Files
 
 - `main.odin` — Entrypoint, agent loop, interactive REPL, and slash commands
-- `auth.odin` — OAuth device flow, token exchange/refresh, credential persistence, base URL extraction
-- `copilot.odin` — `/models`, `/chat/completions`, `/responses`, and `/v1/messages` (blocking and SSE streaming)
-- `http.odin` — Thin `vendor:curl` HTTP client (buffered + streaming callback)
-- `tools.odin` — Built-in coding tools (`read`, `write`, `edit`, `list_dir`, `find_files`, `grep`, `bash`)
-- `session.odin` — Session serialization, listing, restoring, and auto-saving
+- `auth.odin` — Multi-provider auth (Copilot OAuth device flow/refresh, Gemini, Ollama, SIERRA), credential persistence, base URL resolution
+- `copilot.odin` — Model catalogue and streaming/blocking inference across Copilot (`/chat/completions`, `/responses`, `/v1/messages`), Gemini, Ollama (`/api/tags`, `/api/show`, `/api/chat`), and SIERRA
+- `http.odin` — Thin `vendor:curl` HTTP client (buffered + streaming callback + idle/total timeouts)
+- `tools.odin` — Built-in coding tools (`read`, `write`, `edit`, `list_dir`, `find_files`, `grep`, `bash`, `subagent`, `subagents`)
+- `subagent.odin` — Isolated single and parallel sub-agent execution with optional git worktree isolation
+- `session.odin` — Session serialization, listing, restoring, forking, rewinding, exporting, and auto-saving
 - `compaction.odin` — Manual and automatic context compaction
 - `settings.odin` — Persistent settings (`~/.config/mimir/settings.json`)
+- `themes.odin` — Built-in color themes and terminal palette rendering
 - `input.odin` — Raw-mode line editor, Tab completion, history, and live input queue
 - `ui.odin` — Terminal UI rendering, status bar, and streaming output
-- `platform_posix.odin` / `platform_windows.odin` — OS-specific terminal, signal, and shell handling
+- `platform_posix.odin` / `platform_windows.odin` — OS-specific terminal, resize, signal, and shell handling

@@ -885,6 +885,45 @@ test_gitignore_and_edit_diagnostics_and_history_persistence :: proc(t: ^testing.
 }
 
 @(test)
+test_markdown_table_formatting :: proc(t: ^testing.T) {
+	rows := []string{
+		"| Name | Status | Count |",
+		"|:-----|:------:|------:|",
+		"| **alpha** | `ok` | 42 |",
+		"| beta\\|2 | ✅ done | 7 |",
+	}
+	tbl := ui_format_markdown_table(rows, max_width = 80, allocator = context.temp_allocator)
+	lines := strings.split_lines(tbl, context.temp_allocator)
+	testing.expect(t, len(lines) == 6, fmt.tprintf("expected 6 lines, got %d", len(lines)))
+	testing.expect(t, strings.contains(lines[0], "╭") && strings.contains(lines[0], "╮"))
+	testing.expect(t, strings.contains(lines[2], "├") && strings.contains(lines[2], "┼") && strings.contains(lines[2], "┤"))
+	testing.expect(t, strings.contains(lines[5], "╰") && strings.contains(lines[5], "╯"))
+	testing.expect(t, strings.contains(lines[4], "beta|2"))
+
+	// Every row in the rendered table must have identical visible display width.
+	expected_w := visible_display_width(lines[0])
+	for line, li in lines {
+		testing.expect_value(t, visible_display_width(line), expected_w)
+		_ = li
+	}
+
+	// Narrow terminal width triggers clean multi-line cell wrapping without breaking borders.
+	wide_rows := []string{
+		"| Feature | Description |",
+		"|---------|-------------|",
+		"| Wrapping | Long descriptions should wrap cleanly inside their own column |",
+	}
+	wrapped_tbl := ui_format_markdown_table(wide_rows, max_width = 40, allocator = context.temp_allocator)
+	wlines := strings.split_lines(wrapped_tbl, context.temp_allocator)
+	testing.expect(t, len(wlines) > 5, "expected wrapped table to span multiple body lines")
+	w_expected := visible_display_width(wlines[0])
+	testing.expect(t, w_expected <= 40, fmt.tprintf("expected table width <= 40, got %d", w_expected))
+	for wl in wlines {
+		testing.expect_value(t, visible_display_width(wl), w_expected)
+	}
+}
+
+@(test)
 test_subagent_modes_parallel_safety_and_guards :: proc(t: ^testing.T) {
 	// Mode parsing
 	m1, ok1 := parse_subagent_mode("")

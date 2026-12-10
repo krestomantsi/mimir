@@ -7,6 +7,7 @@ import "core:strings"
 import "core:sync"
 import "core:terminal"
 import "core:time"
+import "core:unicode/utf8"
 
 ANSI_RESET     :: "\x1b[0m"
 ANSI_DIM       :: "\x1b[2m"
@@ -76,9 +77,11 @@ UI_State :: struct {
 	task_start_tick:   time.Tick,
 	active_tool:       string,
 	live_tool_shown:   bool,
-	md_line_buf:       strings.Builder,
-	md_in_code:        bool,
-	md_code_lang:      string,
+	md_line_buf:           strings.Builder,
+	md_in_code:            bool,
+	md_code_lang:          string,
+	md_table_rows:         [dynamic]string,
+	md_table_status_shown: bool,
 }
 
 ui_init :: proc() -> UI_State {
@@ -92,13 +95,18 @@ ui_init :: proc() -> UI_State {
 		is_term = platform_console_init()
 	}
 	return UI_State{
-		is_tty      = is_term,
-		md_line_buf = strings.builder_make(context.allocator),
+		is_tty        = is_term,
+		md_line_buf   = strings.builder_make(context.allocator),
+		md_table_rows = make([dynamic]string, 0, 16, context.allocator),
 	}
 }
 
 ui_destroy :: proc(ui: ^UI_State) {
 	strings.builder_destroy(&ui.md_line_buf)
+	for row in ui.md_table_rows {
+		delete(row, context.allocator)
+	}
+	delete(ui.md_table_rows)
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
 		ui.md_code_lang = ""
@@ -199,6 +207,11 @@ ui_stream_begin :: proc(app: ^App) {
 	ui.wait_start_tick = time.tick_now()
 	ui.thinking_col = 0
 	strings.builder_reset(&ui.md_line_buf)
+	for row in ui.md_table_rows {
+		delete(row, context.allocator)
+	}
+	clear(&ui.md_table_rows)
+	ui.md_table_status_shown = false
 	ui.md_in_code = false
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
@@ -524,7 +537,10 @@ ui_highlight_code_line :: proc(line: string, lang: string, b: ^strings.Builder) 
 }
 
 @(private = "file")
-ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
+ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style := "") {
+	if len(base_style) > 0 {
+		strings.write_string(b, base_style)
+	}
 	i := 0
 	n := len(line)
 	for i < n {
@@ -535,6 +551,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 				strings.write_string(b, ANSI_CYAN)
 				strings.write_string(b, line[i + 1 : i + 1 + close])
 				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
 				i += close + 2
 				continue
 			}
@@ -560,6 +579,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 						strings.write_string(b, url)
 						strings.write_string(b, ")")
 						strings.write_string(b, ANSI_RESET)
+						if len(base_style) > 0 {
+							strings.write_string(b, base_style)
+						}
 						i = after_br + 1 + close_par + 1
 						continue
 					}
@@ -572,6 +594,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 				strings.write_string(b, ANSI_BOLD)
 				strings.write_string(b, line[i + 2 : i + 2 + close])
 				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
 				i += close + 4
 				continue
 			}
@@ -583,6 +608,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 				strings.write_string(b, ANSI_STRIKE)
 				strings.write_string(b, line[i + 2 : i + 2 + close])
 				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
 				i += close + 4
 				continue
 			}
@@ -593,12 +621,18 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder) {
 				strings.write_string(b, ANSI_ITALIC)
 				strings.write_string(b, line[i + 1 : i + 1 + close])
 				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
 				i += close + 2
 				continue
 			}
 		}
 		strings.write_byte(b, line[i])
 		i += 1
+	}
+	if len(base_style) > 0 {
+		strings.write_string(b, ANSI_RESET)
 	}
 }
 
@@ -638,6 +672,456 @@ is_markdown_table_sep :: proc(trimmed: string) -> bool {
 		}
 	}
 	return has_dash
+}
+
+@(private = "file")
+is_markdown_table_line :: proc(line: string) -> bool {
+	trimmed := strings.trim_space(line)
+	return len(trimmed) >= 2 && strings.has_prefix(trimmed, "|") && strings.has_suffix(trimmed, "|")
+}
+
+Table_Align :: enum {
+	Left,
+	Center,
+	Right,
+}
+
+@(private = "file")
+parse_table_cells :: proc(line: string, allocator := context.temp_allocator) -> []string {
+	trimmed := strings.trim_space(line)
+	if strings.has_prefix(trimmed, "|") {
+		trimmed = trimmed[1:]
+	}
+	if strings.has_suffix(trimmed, "|") && (len(trimmed) < 2 || trimmed[len(trimmed) - 2] != '\\') {
+		trimmed = trimmed[:len(trimmed) - 1]
+	}
+	cells := make([dynamic]string, 0, 8, allocator)
+	cur := strings.builder_make(allocator)
+	for i := 0; i < len(trimmed); i += 1 {
+		if trimmed[i] == '\\' && i + 1 < len(trimmed) && trimmed[i + 1] == '|' {
+			strings.write_byte(&cur, '|')
+			i += 1
+			continue
+		}
+		if trimmed[i] == '|' {
+			append(&cells, strings.trim_space(strings.to_string(cur)))
+			cur = strings.builder_make(allocator)
+			continue
+		}
+		strings.write_byte(&cur, trimmed[i])
+	}
+	append(&cells, strings.trim_space(strings.to_string(cur)))
+	return cells[:]
+}
+
+@(private = "file")
+parse_table_alignments :: proc(sep_line: string, num_cols: int, allocator := context.temp_allocator) -> []Table_Align {
+	aligns := make([]Table_Align, num_cols, allocator)
+	cells := parse_table_cells(sep_line, context.temp_allocator)
+	for c, i in cells {
+		if i >= num_cols {
+			break
+		}
+		left_colon := strings.has_prefix(c, ":")
+		right_colon := strings.has_suffix(c, ":")
+		if left_colon && right_colon {
+			aligns[i] = .Center
+		} else if right_colon {
+			aligns[i] = .Right
+		} else {
+			aligns[i] = .Left
+		}
+	}
+	return aligns
+}
+
+@(private = "file")
+rune_display_width :: proc(r: rune) -> int {
+	if r == 0x200D || (r >= 0xFE00 && r <= 0xFE0F) || (r >= 0x0300 && r <= 0x036F) || (r >= 0x200B && r <= 0x200F) {
+		return 0
+	}
+	if (r >= 0x1100 && r <= 0x115F) ||
+	   (r >= 0x2329 && r <= 0x232A) ||
+	   (r >= 0x2600 && r <= 0x27BF) ||
+	   (r >= 0x2E80 && r <= 0x303E) ||
+	   (r >= 0x3041 && r <= 0x33FF) ||
+	   (r >= 0x3400 && r <= 0x4DBF) ||
+	   (r >= 0x4E00 && r <= 0x9FFF) ||
+	   (r >= 0xAC00 && r <= 0xD7A3) ||
+	   (r >= 0xF900 && r <= 0xFAFF) ||
+	   (r >= 0xFE10 && r <= 0xFE19) ||
+	   (r >= 0xFE30 && r <= 0xFE6F) ||
+	   (r >= 0xFF01 && r <= 0xFF60) ||
+	   (r >= 0xFFE0 && r <= 0xFFE6) ||
+	   (r >= 0x1F300 && r <= 0x1FAFF) ||
+	   (r >= 0x20000 && r <= 0x2FFFD) ||
+	   (r >= 0x30000 && r <= 0x3FFFD) {
+		return 2
+	}
+	return 1
+}
+
+@(private = "file")
+ansi_sequence_len :: proc(s: string, i: int) -> int {
+	if i >= len(s) || s[i] != '\x1b' {
+		return 0
+	}
+	if i + 1 < len(s) && s[i + 1] == '[' {
+		j := i + 2
+		for j < len(s) {
+			if s[j] >= 0x40 && s[j] <= 0x7E {
+				return j + 1 - i
+			}
+			j += 1
+		}
+		return len(s) - i
+	}
+	if i + 1 < len(s) && s[i + 1] == ']' {
+		j := i + 2
+		for j < len(s) {
+			if s[j] == '\x07' {
+				return j + 1 - i
+			}
+			if s[j] == '\x1b' && j + 1 < len(s) && s[j + 1] == '\\' {
+				return j + 2 - i
+			}
+			j += 1
+		}
+		return len(s) - i
+	}
+	return min(2, len(s) - i)
+}
+
+visible_display_width :: proc(s: string) -> int {
+	width := 0
+	i := 0
+	for i < len(s) {
+		if s[i] == '\x1b' {
+			i += ansi_sequence_len(s, i)
+			continue
+		}
+		r, w := utf8.decode_rune_in_string(s[i:])
+		if w <= 0 {
+			w = 1
+		}
+		width += rune_display_width(r)
+		i += w
+	}
+	return width
+}
+
+@(private = "file")
+wrap_rendered_cell :: proc(
+	rendered: string,
+	max_col_w: int,
+	base_style := "",
+	allocator := context.temp_allocator,
+) -> []string {
+	if max_col_w <= 0 || visible_display_width(rendered) <= max_col_w {
+		res := make([]string, 1, allocator)
+		res[0] = rendered
+		return res
+	}
+	lines := make([dynamic]string, 0, 4, allocator)
+	cur_line := strings.builder_make(allocator)
+	active_sgr := strings.builder_make(context.temp_allocator)
+	cur_w := 0
+	last_space_out_len := -1
+	last_space_in_idx := -1
+	last_space_sgr := ""
+	line_start_idx := 0
+
+	i := 0
+	for i < len(rendered) {
+		if rendered[i] == '\x1b' {
+			seq_len := ansi_sequence_len(rendered, i)
+			seq := rendered[i : i + seq_len]
+			strings.write_string(&cur_line, seq)
+			if len(seq) >= 3 && seq[1] == '[' && seq[len(seq) - 1] == 'm' {
+				if seq == ANSI_RESET {
+					strings.builder_reset(&active_sgr)
+				} else {
+					strings.write_string(&active_sgr, seq)
+				}
+			}
+			i += seq_len
+			continue
+		}
+
+		r, rw := utf8.decode_rune_in_string(rendered[i:])
+		if rw <= 0 {
+			rw = 1
+		}
+		cw := rune_display_width(r)
+
+		if cur_w + cw > max_col_w && cur_w > 0 {
+			if last_space_out_len >= 0 && last_space_in_idx > line_start_idx {
+				line_bytes := strings.to_string(cur_line)[:last_space_out_len]
+				finished := strings.builder_make(allocator)
+				strings.write_string(&finished, line_bytes)
+				if len(last_space_sgr) > 0 || len(base_style) > 0 {
+					strings.write_string(&finished, ANSI_RESET)
+				}
+				append(&lines, strings.to_string(finished))
+
+				cur_line = strings.builder_make(allocator)
+				if len(base_style) > 0 {
+					strings.write_string(&cur_line, base_style)
+				}
+				if len(last_space_sgr) > 0 {
+					strings.write_string(&cur_line, last_space_sgr)
+				}
+				strings.builder_reset(&active_sgr)
+				if len(last_space_sgr) > 0 {
+					strings.write_string(&active_sgr, last_space_sgr)
+				}
+				i = last_space_in_idx
+				for i < len(rendered) && rendered[i] == ' ' {
+					i += 1
+				}
+				line_start_idx = i
+				cur_w = 0
+				last_space_out_len = -1
+				last_space_in_idx = -1
+				last_space_sgr = ""
+				continue
+			}
+
+			if strings.builder_len(active_sgr) > 0 || len(base_style) > 0 {
+				strings.write_string(&cur_line, ANSI_RESET)
+			}
+			append(&lines, strings.to_string(cur_line))
+			cur_line = strings.builder_make(allocator)
+			if len(base_style) > 0 {
+				strings.write_string(&cur_line, base_style)
+			}
+			if strings.builder_len(active_sgr) > 0 {
+				strings.write_string(&cur_line, strings.to_string(active_sgr))
+			}
+			line_start_idx = i
+			cur_w = 0
+			last_space_out_len = -1
+			last_space_in_idx = -1
+			last_space_sgr = ""
+		}
+
+		strings.write_string(&cur_line, rendered[i : i + rw])
+		cur_w += cw
+		if r == ' ' {
+			last_space_out_len = strings.builder_len(cur_line) - rw
+			last_space_in_idx = i + rw
+			last_space_sgr = strings.clone(strings.to_string(active_sgr), context.temp_allocator)
+		}
+		i += rw
+	}
+
+	if strings.builder_len(cur_line) > 0 || len(lines) == 0 {
+		append(&lines, strings.to_string(cur_line))
+	}
+	return lines[:]
+}
+
+@(private = "file")
+write_table_border :: proc(
+	b: ^strings.Builder,
+	indent: string,
+	left_ch, mid_ch, right_ch: string,
+	col_widths: []int,
+) {
+	strings.write_string(b, indent)
+	strings.write_string(b, ANSI_MUTED)
+	strings.write_string(b, left_ch)
+	for w, ci in col_widths {
+		if ci > 0 {
+			strings.write_string(b, mid_ch)
+		}
+		for _ in 0 ..< (w + 2) {
+			strings.write_string(b, "─")
+		}
+	}
+	strings.write_string(b, right_ch)
+	strings.write_string(b, ANSI_RESET)
+}
+
+ui_format_markdown_table :: proc(
+	raw_rows: []string,
+	max_width := 0,
+	allocator := context.temp_allocator,
+) -> string {
+	if len(raw_rows) == 0 {
+		return ""
+	}
+	first_trimmed := strings.trim_left(raw_rows[0], " \t")
+	indent_len := len(raw_rows[0]) - len(first_trimmed)
+	indent := raw_rows[0][:indent_len]
+
+	has_sep := len(raw_rows) >= 2 && is_markdown_table_sep(strings.trim_space(raw_rows[1]))
+
+	Table_Row_Kind :: enum {
+		Header,
+		Body,
+		Divider,
+	}
+	Parsed_Row :: struct {
+		kind:  Table_Row_Kind,
+		cells: []string,
+	}
+
+	parsed_rows := make([dynamic]Parsed_Row, 0, len(raw_rows), context.temp_allocator)
+	num_cols := 0
+	for raw, ri in raw_rows {
+		trimmed := strings.trim_space(raw)
+		if is_markdown_table_sep(trimmed) {
+			if ri == 1 && has_sep {
+				continue
+			}
+			append(&parsed_rows, Parsed_Row{kind = .Divider})
+			continue
+		}
+		cells := parse_table_cells(trimmed, context.temp_allocator)
+		if len(cells) > num_cols {
+			num_cols = len(cells)
+		}
+		kind: Table_Row_Kind = .Header if (ri == 0 && has_sep) else .Body
+		append(&parsed_rows, Parsed_Row{kind = kind, cells = cells})
+	}
+
+	if num_cols == 0 {
+		return strings.join(raw_rows, "\n", allocator)
+	}
+
+	aligns := parse_table_alignments(raw_rows[1], num_cols, context.temp_allocator) if has_sep else make([]Table_Align, num_cols, context.temp_allocator)
+
+	header_style := "\x1b[1;36m"
+	rendered_rows := make([][][]string, len(parsed_rows), context.temp_allocator)
+	col_widths := make([]int, num_cols, context.temp_allocator)
+	for c in 0 ..< num_cols {
+		col_widths[c] = 1
+	}
+
+	// Render inline markdown for every cell and measure natural column widths.
+	rendered_single := make([][]string, len(parsed_rows), context.temp_allocator)
+	for row, ri in parsed_rows {
+		if row.kind == .Divider {
+			continue
+		}
+		rendered_single[ri] = make([]string, num_cols, context.temp_allocator)
+		base_style := header_style if row.kind == .Header else ""
+		for c in 0 ..< num_cols {
+			cell_raw := row.cells[c] if c < len(row.cells) else ""
+			cb := strings.builder_make(context.temp_allocator)
+			ui_render_inline_markdown(cell_raw, &cb, base_style)
+			cell_str := strings.to_string(cb)
+			rendered_single[ri][c] = cell_str
+			w := visible_display_width(cell_str)
+			if w > col_widths[c] {
+				col_widths[c] = w
+			}
+		}
+	}
+
+	// Fit table within terminal width if needed by shrinking widest columns first.
+	term_w := max_width if max_width > 0 else terminal_columns()
+	if term_w > 0 {
+		overhead := indent_len + (num_cols + 1) + 2 * num_cols
+		avail := term_w - overhead
+		if avail >= num_cols * 3 {
+			total_w := 0
+			for w in col_widths {
+				total_w += w
+			}
+			for total_w > avail {
+				best_c := -1
+				best_w := 3
+				for w, c in col_widths {
+					if w > best_w {
+						best_w = w
+						best_c = c
+					}
+				}
+				if best_c < 0 {
+					break
+				}
+				col_widths[best_c] -= 1
+				total_w -= 1
+			}
+		}
+	}
+
+	// Wrap cells to their final column widths.
+	for row, ri in parsed_rows {
+		if row.kind == .Divider {
+			continue
+		}
+		rendered_rows[ri] = make([][]string, num_cols, context.temp_allocator)
+		base_style := header_style if row.kind == .Header else ""
+		for c in 0 ..< num_cols {
+			rendered_rows[ri][c] = wrap_rendered_cell(rendered_single[ri][c], col_widths[c], base_style, context.temp_allocator)
+		}
+	}
+
+	b := strings.builder_make(allocator)
+	write_table_border(&b, indent, "╭", "┬", "╮", col_widths)
+	strings.write_byte(&b, '\n')
+
+	for row, ri in parsed_rows {
+		if row.kind == .Divider {
+			write_table_border(&b, indent, "├", "┼", "┤", col_widths)
+			strings.write_byte(&b, '\n')
+			continue
+		}
+		row_h := 1
+		for c in 0 ..< num_cols {
+			if len(rendered_rows[ri][c]) > row_h {
+				row_h = len(rendered_rows[ri][c])
+			}
+		}
+		for vl in 0 ..< row_h {
+			strings.write_string(&b, indent)
+			for c in 0 ..< num_cols {
+				strings.write_string(&b, ANSI_MUTED)
+				strings.write_string(&b, "│ ")
+				strings.write_string(&b, ANSI_RESET)
+				cell_line := rendered_rows[ri][c][vl] if vl < len(rendered_rows[ri][c]) else ""
+				vis_w := visible_display_width(cell_line)
+				pad := max(col_widths[c] - vis_w, 0)
+				switch aligns[c] {
+				case .Left:
+					strings.write_string(&b, cell_line)
+					for _ in 0 ..< pad {
+						strings.write_byte(&b, ' ')
+					}
+				case .Right:
+					for _ in 0 ..< pad {
+						strings.write_byte(&b, ' ')
+					}
+					strings.write_string(&b, cell_line)
+				case .Center:
+					lpad := pad / 2
+					rpad := pad - lpad
+					for _ in 0 ..< lpad {
+						strings.write_byte(&b, ' ')
+					}
+					strings.write_string(&b, cell_line)
+					for _ in 0 ..< rpad {
+						strings.write_byte(&b, ' ')
+					}
+				}
+				strings.write_byte(&b, ' ')
+			}
+			strings.write_string(&b, ANSI_MUTED)
+			strings.write_string(&b, "│")
+			strings.write_string(&b, ANSI_RESET)
+			strings.write_byte(&b, '\n')
+		}
+		if row.kind == .Header && has_sep {
+			write_table_border(&b, indent, "├", "┼", "┤", col_widths)
+			strings.write_byte(&b, '\n')
+		}
+	}
+
+	write_table_border(&b, indent, "╰", "┴", "╯", col_widths)
+	return strings.to_string(b)
 }
 
 // Renders a single completed markdown line for TTY output, updating fenced code-block state.
@@ -833,6 +1317,28 @@ ui_clear_streamed_line :: proc(raw_line: string) {
 	fmt.print(ANSI_CLR_LN)
 }
 
+@(private = "file")
+ui_flush_stream_table_locked :: proc(ui: ^UI_State) {
+	if ui.md_table_status_shown {
+		fmt.print(ANSI_CLR_LN)
+		ui.md_table_status_shown = false
+	}
+	if len(ui.md_table_rows) == 0 {
+		return
+	}
+	if len(ui.md_table_rows) >= 2 {
+		formatted := ui_format_markdown_table(ui.md_table_rows[:], 0, context.temp_allocator)
+		fmt.printf("%s\n", formatted)
+	} else {
+		formatted := ui_format_markdown_line(ui.md_table_rows[0], &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
+		fmt.printf("%s\n", formatted)
+	}
+	for row in ui.md_table_rows {
+		delete(row, context.allocator)
+	}
+	clear(&ui.md_table_rows)
+}
+
 ui_stream_text :: proc(app: ^App, delta: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
@@ -868,14 +1374,32 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 	for len(rest) > 0 {
 		if nl := strings.index_byte(rest, '\n'); nl >= 0 {
 			already_printed := strings.to_string(ui.md_line_buf)
-			ui_clear_streamed_line(already_printed)
+			if ui.md_table_status_shown && len(already_printed) == 0 {
+				fmt.print(ANSI_CLR_LN)
+				ui.md_table_status_shown = false
+			} else {
+				ui_clear_streamed_line(already_printed)
+			}
 			strings.write_string(&ui.md_line_buf, rest[:nl])
 			full_line := strings.to_string(ui.md_line_buf)
-			formatted := ui_format_markdown_line(full_line, &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
-			fmt.printf("%s\n", formatted)
+			if !ui.md_in_code && is_markdown_table_line(full_line) {
+				append(&ui.md_table_rows, strings.clone(full_line, context.allocator))
+				n_rows := len(ui.md_table_rows)
+				suffix := "s" if n_rows != 1 else ""
+				fmt.printf("%s│ table (%d row%s)…%s", ANSI_MUTED, n_rows, suffix, ANSI_RESET)
+				ui.md_table_status_shown = true
+			} else {
+				ui_flush_stream_table_locked(ui)
+				formatted := ui_format_markdown_line(full_line, &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
+				fmt.printf("%s\n", formatted)
+			}
 			strings.builder_reset(&ui.md_line_buf)
 			rest = rest[nl + 1:]
 		} else {
+			if ui.md_table_status_shown {
+				fmt.print(ANSI_CLR_LN)
+				ui.md_table_status_shown = false
+			}
 			strings.write_string(&ui.md_line_buf, rest)
 			if ui.md_in_code {
 				fmt.printf("%s%s%s", ANSI_FG_GRAY, rest, ANSI_RESET)
@@ -905,9 +1429,17 @@ ui_stream_end :: proc(app: ^App) {
 		if ui.phase == .Text && ui.is_tty && strings.builder_len(ui.md_line_buf) > 0 {
 			full_line := strings.to_string(ui.md_line_buf)
 			ui_clear_streamed_line(full_line)
-			formatted := ui_format_markdown_line(full_line, &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
-			fmt.printf("%s\n", formatted)
+			if !ui.md_in_code && is_markdown_table_line(full_line) {
+				append(&ui.md_table_rows, strings.clone(full_line, context.allocator))
+				ui_flush_stream_table_locked(ui)
+			} else {
+				ui_flush_stream_table_locked(ui)
+				formatted := ui_format_markdown_line(full_line, &ui.md_in_code, context.temp_allocator, &ui.md_code_lang)
+				fmt.printf("%s\n", formatted)
+			}
 			strings.builder_reset(&ui.md_line_buf)
+		} else if ui.phase == .Text && ui.is_tty && len(ui.md_table_rows) > 0 {
+			ui_flush_stream_table_locked(ui)
 		} else if ui.phase == .Thinking {
 			if ui.is_tty {
 				fmt.printf("\n%s╰─%s\n", ANSI_MUTED, ANSI_RESET)
@@ -918,6 +1450,11 @@ ui_stream_end :: proc(app: ^App) {
 			fmt.println()
 		}
 	}
+	for row in ui.md_table_rows {
+		delete(row, context.allocator)
+	}
+	clear(&ui.md_table_rows)
+	ui.md_table_status_shown = false
 	ui.md_in_code = false
 	ui.thinking_col = 0
 	if len(ui.md_code_lang) > 0 {
@@ -1144,12 +1681,30 @@ ui_print_markdown_block :: proc(app: ^App, text: string) {
 	defer if len(code_lang) > 0 {
 		delete(code_lang, context.allocator)
 	}
+	table_rows := make([dynamic]string, 0, 16, context.temp_allocator)
+	flush_table :: proc(rows: ^[dynamic]string, in_code: ^bool, code_lang: ^string) {
+		if len(rows) == 0 {
+			return
+		}
+		if len(rows) >= 2 {
+			fmt.println(ui_format_markdown_table(rows[:], 0, context.temp_allocator))
+		} else {
+			fmt.println(ui_format_markdown_line(rows[0], in_code, context.temp_allocator, code_lang))
+		}
+		clear(rows)
+	}
 	rest := text
 	for raw_line in strings.split_lines_iterator(&rest) {
 		line := strings.trim_suffix(raw_line, "\r")
+		if !in_code && is_markdown_table_line(line) {
+			append(&table_rows, line)
+			continue
+		}
+		flush_table(&table_rows, &in_code, &code_lang)
 		formatted := ui_format_markdown_line(line, &in_code, context.temp_allocator, &code_lang)
 		fmt.println(formatted)
 	}
+	flush_table(&table_rows, &in_code, &code_lang)
 	_ = os.flush(os.stdout)
 }
 

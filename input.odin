@@ -1371,6 +1371,7 @@ task_input_end :: proc(cap: ^Task_Input_Capture) {
 	}
 	if cap.app != nil {
 		task_footer_end(cap.app)
+		ui_inline_draft_clear(cap.app)
 	}
 	bracketed_paste_disable()
 	platform_raw_end(&cap.orig_term)

@@ -64,12 +64,15 @@ UI_State :: struct {
 	cursor_on:         bool,
 	last_blink_ns:     i64,
 	wait_start_tick:   time.Tick,
-	footer_active:     bool,
-	footer_suspended:  bool,
-	footer_rows:       int,
-	footer_cols:       int,
-	footer_last_frame: string,
-	task_running:      bool,
+	footer_active:           bool,
+	footer_suspended:        bool,
+	footer_rows:             int,
+	footer_cols:             int,
+	footer_last_frame:       string,
+	inline_draft_shown:      bool,
+	inline_draft_last_frame: string,
+	thinking_col:            int,
+	task_running:            bool,
 	task_start_tick:   time.Tick,
 	active_tool:       string,
 	live_tool_shown:   bool,
@@ -103,6 +106,10 @@ ui_destroy :: proc(ui: ^UI_State) {
 	if len(ui.footer_last_frame) > 0 {
 		delete(ui.footer_last_frame, context.allocator)
 		ui.footer_last_frame = ""
+	}
+	if len(ui.inline_draft_last_frame) > 0 {
+		delete(ui.inline_draft_last_frame, context.allocator)
+		ui.inline_draft_last_frame = ""
 	}
 	if len(ui.active_tool) > 0 {
 		delete(ui.active_tool, context.allocator)
@@ -184,11 +191,13 @@ ui_stream_begin :: proc(app: ^App) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	ui := &app.ui
+	was_inline := ui_inline_draft_hide_locked(ui)
 	ui.phase = .Waiting
 	ui.cursor_drawn = false
 	ui.cursor_on = true
 	ui.last_blink_ns = time.now()._nsec
 	ui.wait_start_tick = time.tick_now()
+	ui.thinking_col = 0
 	strings.builder_reset(&ui.md_line_buf)
 	ui.md_in_code = false
 	if len(ui.md_code_lang) > 0 {
@@ -197,6 +206,9 @@ ui_stream_begin :: proc(app: ^App) {
 	}
 	if ui.is_tty {
 		ui_draw_waiting_spinner(ui)
+	}
+	if was_inline {
+		ui_render_inline_draft_locked(app)
 	}
 }
 
@@ -213,7 +225,14 @@ ui_tick_cursor :: proc(app: ^App) {
 			return
 		}
 		ui.last_blink_ns = now
+		was_inline := ui_inline_draft_hide_locked(ui)
 		ui_draw_waiting_spinner(ui)
+		if was_inline {
+			ui_render_inline_draft_locked(app)
+		}
+		return
+	}
+	if ui.inline_draft_shown {
 		return
 	}
 	if now - ui.last_blink_ns < 350 * i64(time.Millisecond) {
@@ -228,6 +247,10 @@ ui_stream_thinking :: proc(app: ^App, delta: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	ui := &app.ui
+	was_inline := ui_inline_draft_hide_locked(ui)
+	defer if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	if ui.phase == .Waiting && ui.is_tty {
 		fmt.print(ANSI_CLR_LN)
 		ui.cursor_drawn = false
@@ -236,6 +259,7 @@ ui_stream_thinking :: proc(app: ^App, delta: string) {
 	}
 	if ui.phase != .Thinking {
 		ui.phase = .Thinking
+		ui.thinking_col = 2
 		if ui.is_tty {
 			fmt.printf("%s╭─ thinking%s\n%s│ %s", ANSI_MUTED, ANSI_RESET, ANSI_MUTED, ANSI_RESET)
 		} else {
@@ -250,13 +274,17 @@ ui_stream_thinking :: proc(app: ^App, delta: string) {
 					fmt.printf("%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, rest[:nl], ANSI_RESET)
 				}
 				fmt.printf("\n%s│ %s", ANSI_MUTED, ANSI_RESET)
+				ui.thinking_col = 2
 				rest = rest[nl + 1:]
 			} else {
 				fmt.printf("%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, rest, ANSI_RESET)
+				ui.thinking_col += utf8_rune_count(transmute([]byte)rest)
 				break
 			}
 		}
-		ui_draw_cursor(ui, true)
+		if !was_inline {
+			ui_draw_cursor(ui, true)
+		}
 	} else {
 		fmt.print(delta)
 	}
@@ -809,6 +837,10 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	ui := &app.ui
+	was_inline := ui_inline_draft_hide_locked(ui)
+	defer if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	if ui.phase == .Waiting && ui.is_tty {
 		fmt.print(ANSI_CLR_LN)
 		ui.cursor_drawn = false
@@ -821,6 +853,7 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 		} else {
 			fmt.println()
 		}
+		ui.thinking_col = 0
 	}
 	ui.phase = .Text
 	if !ui.is_tty {
@@ -852,7 +885,9 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 			break
 		}
 	}
-	ui_draw_cursor(ui, true)
+	if !was_inline {
+		ui_draw_cursor(ui, true)
+	}
 	ui.cursor_on = true
 	ui.last_blink_ns = time.now()._nsec
 }
@@ -861,6 +896,7 @@ ui_stream_end :: proc(app: ^App) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	ui := &app.ui
+	was_inline := ui_inline_draft_hide_locked(ui)
 	if ui.phase == .Waiting && ui.is_tty {
 		fmt.print(ANSI_CLR_LN)
 		ui.cursor_drawn = false
@@ -883,11 +919,15 @@ ui_stream_end :: proc(app: ^App) {
 		}
 	}
 	ui.md_in_code = false
+	ui.thinking_col = 0
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
 		ui.md_code_lang = ""
 	}
 	ui.phase = .Idle
+	if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	_ = os.flush(os.stdout)
 }
 
@@ -1031,6 +1071,7 @@ ui_format_tool_summary :: proc(name: string, args_json: string, allocator := con
 ui_tool_call :: proc(app: ^App, call: Tool_Call) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
+	was_inline := ui_inline_draft_hide_locked(&app.ui)
 	preview := ui_format_tool_summary(call.name, call.arguments, context.temp_allocator)
 	if app.ui.is_tty {
 		if len(preview) > 0 {
@@ -1040,6 +1081,9 @@ ui_tool_call :: proc(app: ^App, call: Tool_Call) {
 		}
 	} else {
 		fmt.printf("[tool] %s %s\n", call.name, preview)
+	}
+	if was_inline {
+		ui_render_inline_draft_locked(app)
 	}
 	_ = os.flush(os.stdout)
 }
@@ -1054,6 +1098,7 @@ ui_tool_live_update :: proc(app: ^App, output_so_far: string) {
 	if len(trimmed) == 0 {
 		return
 	}
+	was_inline := ui_inline_draft_hide_locked(&app.ui)
 	last_line := trimmed
 	if nl := strings.last_index_byte(trimmed, '\n'); nl >= 0 {
 		last_line = trimmed[nl + 1:]
@@ -1066,6 +1111,9 @@ ui_tool_live_update :: proc(app: ^App, output_so_far: string) {
 	}
 	fmt.printf("%s%s│%s %s⋯ %s%s", ANSI_CLR_LN, ANSI_MUTED, ANSI_RESET, ANSI_MUTED, preview, ANSI_RESET)
 	app.ui.live_tool_shown = true
+	if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	_ = os.flush(os.stdout)
 }
 
@@ -1073,8 +1121,12 @@ ui_tool_live_clear :: proc(app: ^App) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
 	if app.ui.is_tty && app.ui.live_tool_shown {
+		was_inline := ui_inline_draft_hide_locked(&app.ui)
 		fmt.print(ANSI_CLR_LN)
 		app.ui.live_tool_shown = false
+		if was_inline {
+			ui_render_inline_draft_locked(app)
+		}
 		_ = os.flush(os.stdout)
 	}
 }
@@ -1107,6 +1159,7 @@ ui_subagent_event :: proc(app: ^App, label: string, status: string, is_error := 
 	}
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
+	was_inline := ui_inline_draft_hide_locked(&app.ui)
 	clean_label := ui_single_line_preview(label, context.temp_allocator)
 	if len(clean_label) > 48 {
 		clean_label = fmt.tprintf("%s…", clean_label[:48])
@@ -1125,12 +1178,19 @@ ui_subagent_event :: proc(app: ^App, label: string, status: string, is_error := 
 	} else {
 		fmt.printf("  [subagent:%s] %s\n", clean_label, clean_status)
 	}
+	if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	_ = os.flush(os.stdout)
 }
 
 ui_tool_result :: proc(app: ^App, name, output: string, is_error: bool, elapsed: time.Duration = 0) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
+	was_inline := ui_inline_draft_hide_locked(&app.ui)
+	defer if was_inline {
+		ui_render_inline_draft_locked(app)
+	}
 	if app.ui.is_tty && app.ui.live_tool_shown {
 		fmt.print(ANSI_CLR_LN)
 		app.ui.live_tool_shown = false
@@ -1438,10 +1498,195 @@ ui_render_task_footer_locked :: proc(app: ^App, skip_if_unchanged := false) {
 	_ = os.flush(os.stdout)
 }
 
+ui_write_queue_input_line :: proc(
+	body: ^strings.Builder,
+	draft: string,
+	cursor: int,
+	cols: int,
+	prefix: string,
+	prefix_len: int,
+	placeholder: string,
+) {
+	avail := max(cols - prefix_len - 1, 4)
+
+	// Render control chars like '\n' or '\t' in draft as visible single-cell placeholders so footer stays 1 row.
+	before_runes := utf8_rune_count(transmute([]byte)draft[:cursor])
+	total_runes := utf8_rune_count(transmute([]byte)draft)
+	win_start := 0
+	if before_runes >= avail {
+		win_start = before_runes - avail + 1
+	}
+	win_end := min(win_start + avail, total_runes)
+
+	vb := strings.builder_make(context.temp_allocator)
+	ridx := 0
+	for r in draft {
+		if ridx >= win_start && ridx < win_end {
+			switch r {
+			case '\n', '\r':
+				strings.write_rune(&vb, '↵')
+			case '\t':
+				strings.write_byte(&vb, ' ')
+			case:
+				strings.write_rune(&vb, r)
+			}
+		}
+		ridx += 1
+	}
+	visible_draft := strings.to_string(vb)
+	cursor_in_win := clamp(before_runes - win_start, 0, avail)
+
+	fmt.sbprintf(body, "%s%s%s%s", ANSI_CYAN, ANSI_BOLD, prefix, ANSI_RESET)
+	if len(visible_draft) == 0 {
+		ph := placeholder
+		if utf8_rune_count(transmute([]byte)ph) > avail {
+			pb := strings.builder_make(context.temp_allocator)
+			cnt := 0
+			for r in ph {
+				if cnt >= avail {
+					break
+				}
+				strings.write_rune(&pb, r)
+				cnt += 1
+			}
+			ph = strings.to_string(pb)
+		}
+		fmt.sbprintf(body, "%s%s%s%s", ANSI_MUTED, ANSI_ITALIC, ph, ANSI_RESET)
+	} else {
+		// Split visible_draft at cursor_in_win rune to highlight cursor position in bulk slices.
+		caret_byte := -1
+		caret_end := len(visible_draft)
+		ri := 0
+		for _, byte_off in visible_draft {
+			if ri == cursor_in_win {
+				caret_byte = byte_off
+			} else if ri == cursor_in_win + 1 {
+				caret_end = byte_off
+				break
+			}
+			ri += 1
+		}
+		if caret_byte >= 0 {
+			if caret_byte > 0 {
+				strings.write_string(body, visible_draft[:caret_byte])
+			}
+			fmt.sbprintf(body, "\x1b[7m%s\x1b[27m", visible_draft[caret_byte:caret_end])
+			if caret_end < len(visible_draft) {
+				strings.write_string(body, visible_draft[caret_end:])
+			}
+		} else {
+			strings.write_string(body, visible_draft)
+			strings.write_string(body, "\x1b[7m \x1b[27m")
+		}
+	}
+	strings.write_string(body, "\x1b[K")
+}
+
+// Erase the transient inline draft line (used when DECSTBM footer is disabled, e.g. Zellij/conhost)
+// and restore the cursor to the active output line above it. Caller must hold app.ui.mu.
+ui_inline_draft_hide_locked :: proc(ui: ^UI_State) -> bool {
+	if !ui.inline_draft_shown || !ui.is_tty {
+		return false
+	}
+	cols := max(terminal_columns(), 1)
+	col := 0
+	if ui.phase == .Text {
+		cells := utf8_rune_count(transmute([]byte)strings.to_string(ui.md_line_buf))
+		col = cells % cols
+	} else if ui.phase == .Thinking {
+		col = ui.thinking_col % cols
+	}
+	if col > 0 {
+		fmt.printf("\r\x1b[2K\x1b[1A\r\x1b[%dC", col)
+	} else {
+		fmt.print("\r\x1b[2K\x1b[1A\r")
+	}
+	ui.inline_draft_shown = false
+	_ = os.flush(os.stdout)
+	return true
+}
+
+// Render a transient single-line queue input bar below the current output line when the
+// pinned DECSTBM footer is unavailable (e.g. inside Zellij or legacy conhost).
+// Caller must hold app.ui.mu.
+ui_render_inline_draft_locked :: proc(app: ^App, skip_if_unchanged := false) {
+	ui := &app.ui
+	if ui.footer_active || !ui.is_tty || !app.task_capture.active {
+		return
+	}
+	sync.mutex_lock(&app.queue_mu)
+	qcount := len(app.queued_messages)
+	draft := strings.clone(string(app.queued_draft[:]), context.temp_allocator)
+	cursor := clamp(app.task_capture.cursor, 0, len(draft))
+	sync.mutex_unlock(&app.queue_mu)
+
+	if len(draft) == 0 && qcount == 0 {
+		_ = ui_inline_draft_hide_locked(ui)
+		if len(ui.inline_draft_last_frame) > 0 {
+			delete(ui.inline_draft_last_frame, context.allocator)
+			ui.inline_draft_last_frame = ""
+		}
+		return
+	}
+
+	cols := max(terminal_columns(), 20)
+	prefix := "queue❯ "
+	if qcount > 0 {
+		prefix = fmt.tprintf("queue(%d)❯ ", qcount)
+	}
+	prefix_len := utf8_rune_count(transmute([]byte)prefix)
+	placeholder := "(Enter=queue, Esc/↑=edit)" if qcount > 0 else "(type to queue…)"
+
+	body := strings.builder_make(context.temp_allocator)
+	ui_write_queue_input_line(&body, draft, cursor, cols, prefix, prefix_len, placeholder)
+	frame_body := strings.to_string(body)
+
+	if ui.inline_draft_shown && skip_if_unchanged && frame_body == ui.inline_draft_last_frame {
+		return
+	}
+	if len(ui.inline_draft_last_frame) > 0 {
+		delete(ui.inline_draft_last_frame, context.allocator)
+	}
+	ui.inline_draft_last_frame = strings.clone(frame_body, context.allocator)
+
+	out := strings.builder_make(context.temp_allocator)
+	strings.write_string(&out, "\x1b[?2026h\x1b[?7l")
+	if ui.inline_draft_shown {
+		strings.write_byte(&out, '\r')
+	} else {
+		if ui.cursor_drawn {
+			ui_erase_cursor(ui)
+		}
+		strings.write_string(&out, "\r\n")
+		ui.inline_draft_shown = true
+	}
+	strings.write_string(&out, frame_body)
+	strings.write_string(&out, "\x1b[?7h\x1b[?2026l")
+	fmt.print(strings.to_string(out))
+	_ = os.flush(os.stdout)
+}
+
+ui_inline_draft_clear :: proc(app: ^App) {
+	if app == nil {
+		return
+	}
+	sync.mutex_lock(&app.ui.mu)
+	defer sync.mutex_unlock(&app.ui.mu)
+	_ = ui_inline_draft_hide_locked(&app.ui)
+	if len(app.ui.inline_draft_last_frame) > 0 {
+		delete(app.ui.inline_draft_last_frame, context.allocator)
+		app.ui.inline_draft_last_frame = ""
+	}
+}
+
 ui_refresh_task_footer :: proc(app: ^App, skip_if_unchanged := false) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
-	ui_render_task_footer_locked(app, skip_if_unchanged)
+	if app.ui.footer_active {
+		ui_render_task_footer_locked(app, skip_if_unchanged)
+	} else if app.task_capture.active && app.ui.is_tty {
+		ui_render_inline_draft_locked(app, skip_if_unchanged)
+	}
 }
 
 ui_queue_notice :: proc(app: ^App, msg: string, queue_len: int) {
@@ -1454,6 +1699,7 @@ ui_queue_notice :: proc(app: ^App, msg: string, queue_len: int) {
 		ui_render_task_footer_locked(app)
 		return
 	}
+	_ = ui_inline_draft_hide_locked(&app.ui)
 	preview := ui_single_line_preview(msg, context.temp_allocator)
 	if len(preview) > 60 {
 		preview = fmt.tprintf("%s…", preview[:60])
@@ -1898,6 +2144,7 @@ ui_prompt :: proc(app: ^App) {
 ui_error :: proc(app: ^App, msg: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
+	_ = ui_inline_draft_hide_locked(&app.ui)
 	if app.ui.is_tty {
 		fmt.eprintf("%s%s✗ error:%s %s\n", ANSI_RED, ANSI_BOLD, ANSI_RESET, msg)
 	} else {
@@ -1908,6 +2155,7 @@ ui_error :: proc(app: ^App, msg: string) {
 ui_info :: proc(app: ^App, format: string, args: ..any) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
+	_ = ui_inline_draft_hide_locked(&app.ui)
 	if app.ui.is_tty {
 		fmt.print(ANSI_MUTED)
 		fmt.printf(format, ..args)

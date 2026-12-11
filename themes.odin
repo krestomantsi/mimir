@@ -599,10 +599,12 @@ format_ansi_rgb :: proc(slot: int, hex: string, is_bg: bool) -> string {
 	return fmt.bprintf(theme_ansi_bufs[slot][:], "\x1b[%s;2;%d;%d;%dm", mode, r, g, b)
 }
 
-@(private = "file")
-format_ansi_muted :: proc(slot: int, fg_hex, bg_hex: string) -> string {
-	fr, fg, fb, ok1 := parse_hex_rgb(fg_hex)
-	br, bg, bb, ok2 := parse_hex_rgb(bg_hex)
+theme_format_muted_into :: proc(buf: []u8, t: Theme_Palette) -> string {
+	if t.name == "default" {
+		return ANSI_DEFAULT_MUTED
+	}
+	fr, fg, fb, ok1 := parse_hex_rgb(t.fg_gray)
+	br, bg, bb, ok2 := parse_hex_rgb(t.bg_dark)
 	if !ok1 || !ok2 {
 		return ANSI_DEFAULT_MUTED
 	}
@@ -610,7 +612,7 @@ format_ansi_muted :: proc(slot: int, fg_hex, bg_hex: string) -> string {
 	r := u8((int(fr) * 55 + int(br) * 45) / 100)
 	g := u8((int(fg) * 55 + int(bg) * 45) / 100)
 	b := u8((int(fb) * 55 + int(bb) * 45) / 100)
-	return fmt.bprintf(theme_ansi_bufs[slot][:], "\x1b[38;2;%d;%d;%dm", r, g, b)
+	return fmt.bprintf(buf, "\x1b[38;2;%d;%d;%dm", r, g, b)
 }
 
 theme_find :: proc(name: string) -> (Theme_Palette, bool) {
@@ -665,7 +667,7 @@ theme_apply :: proc(name: string) -> (applied_name: string, ok: bool) {
 	ANSI_BG_DARK = format_ansi_rgb(9, t.bg_dark, true)
 	ANSI_BG_CODE = format_ansi_rgb(10, t.bg_code, true)
 	ANSI_FG_GRAY = format_ansi_rgb(11, t.fg_gray, false)
-	ANSI_MUTED   = format_ansi_muted(12, t.fg_gray, t.bg_dark)
+	ANSI_MUTED   = theme_format_muted_into(theme_ansi_bufs[12][:], t)
 	return t.name, true
 }
 

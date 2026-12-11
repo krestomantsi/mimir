@@ -1572,14 +1572,17 @@ test_ui_visual_helpers :: proc(t: ^testing.T) {
 	link_line := ui_format_markdown_line("See [Odin](https://odin-lang.org)", &in_code, context.temp_allocator, &code_lang)
 	testing.expect(t, strings.contains(link_line, "\x1b]8;;https://odin-lang.org\x1b\\"))
 
-	// Theme muted color derivation & reset
-	defer _, _ = theme_apply("default")
-	_, ok_dark := theme_apply("catppuccin")
-	testing.expect(t, ok_dark && strings.has_prefix(ANSI_MUTED, "\x1b[38;2;"))
-	_, ok_light := theme_apply("catppuccin-latte")
-	testing.expect(t, ok_light && strings.has_prefix(ANSI_MUTED, "\x1b[38;2;"))
-	_, ok_def := theme_apply("default")
-	testing.expect(t, ok_def && ANSI_MUTED == ANSI_DEFAULT_MUTED)
+	// Theme muted color derivation & reset (pure helper avoids mutating global ANSI_* state across parallel test threads)
+	muted_buf: [32]u8
+	tp_dark, ok_dark := theme_find("catppuccin")
+	muted_dark := theme_format_muted_into(muted_buf[:], tp_dark)
+	testing.expect(t, ok_dark && strings.has_prefix(muted_dark, "\x1b[38;2;"))
+	tp_light, ok_light := theme_find("catppuccin-latte")
+	muted_light := theme_format_muted_into(muted_buf[:], tp_light)
+	testing.expect(t, ok_light && strings.has_prefix(muted_light, "\x1b[38;2;"))
+	tp_def, ok_def := theme_find("default")
+	muted_def := theme_format_muted_into(muted_buf[:], tp_def)
+	testing.expect(t, ok_def && muted_def == ANSI_DEFAULT_MUTED)
 }
 
 @(test)

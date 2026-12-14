@@ -424,6 +424,7 @@ http_request :: proc(
 	curl.easy_setopt(handle, .TCP_KEEPALIVE, c.long(1))
 	curl.easy_setopt(handle, .TCP_KEEPIDLE, c.long(30))
 	curl.easy_setopt(handle, .TCP_KEEPINTVL, c.long(15))
+	curl.easy_setopt(handle, .TCP_KEEPCNT, c.long(4))
 	if fresh_connect {
 		curl.easy_setopt(handle, .FRESH_CONNECT, c.long(1))
 	}

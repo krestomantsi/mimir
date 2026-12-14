@@ -169,7 +169,7 @@ build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocat
 			case "read":
 				snippet = "Read file or directory (path:50-120, comma lists, :-60, :raw; 2-level dir tree; defaults to 300 lines)"
 			case "write":
-				snippet = "Create or overwrite files"
+				snippet = "Create, overwrite, or append (append=true) files"
 			case "edit":
 				snippet = "Make precise file edits with exact text replacement"
 			case "list_dir":
@@ -233,7 +233,7 @@ build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocat
 		)
 	}
 	if has_write {
-		strings.write_string(&b, "\n- Use write only for new files or complete rewrites.")
+		strings.write_string(&b, "\n- Use write only for new files or complete rewrites. For very large files (>400 lines or multi-page documents), write the first part and extend it in chunks with write(append=true) rather than one giant tool call.")
 	}
 	if has_bash {
 		fmt.sbprintf(
@@ -1024,6 +1024,8 @@ Flags:
   -r, --resume [id|#|last]                Restore a saved session on startup (alias: --restore)
   --tools / --no-tools                    Enable or disable coding tools
   --max-turns <n>                         Max tool-loop turns per prompt (0 = unbounded, default: 0)
+  --timeout <secs>                        First-event request timeout in seconds (default: 180)
+  --idle-timeout <secs>                   Stream idle timeout in seconds (0 = disabled, default: 300)
   --auto-compact / --no-auto-compact      Enable or disable auto-compaction (default: enabled)
   --save-settings                         Persist flag values to settings.json
 
@@ -1592,6 +1594,50 @@ parse_agent_flags :: proc(app: ^App, args: []string) -> (flags: Agent_Flags, ok:
 					}
 				}
 				if has_digit {app.max_turns = n}
+			}
+		case a == "--timeout" && i + 1 < len(args):
+			i += 1
+			v := args[i]
+			n: i64 = 0
+			has_digit := false
+			valid := len(v) > 0
+			for r in v {
+				if r >= '0' && r <= '9' {
+					n = n * 10 + i64(r - '0')
+					has_digit = true
+				} else {
+					valid = false
+					break
+				}
+			}
+			if !valid || !has_digit || n <= 0 {
+				ui_error(app, fmt.tprintf("invalid --timeout %q (expected positive integer seconds)", v))
+				return {}, false
+			}
+			app.timeout_secs = c.long(n)
+		case a == "--idle-timeout" && i + 1 < len(args):
+			i += 1
+			v := args[i]
+			if v == "0" || v == "off" || v == "none" || v == "disabled" {
+				app.idle_timeout_secs = 0
+			} else {
+				n: i64 = 0
+				has_digit := false
+				valid := len(v) > 0
+				for r in v {
+					if r >= '0' && r <= '9' {
+						n = n * 10 + i64(r - '0')
+						has_digit = true
+					} else {
+						valid = false
+						break
+					}
+				}
+				if !valid || !has_digit {
+					ui_error(app, fmt.tprintf("invalid --idle-timeout %q (expected integer seconds or 0/off)", v))
+					return {}, false
+				}
+				app.idle_timeout_secs = c.long(n)
 			}
 		case:
 			append(&parts, a)

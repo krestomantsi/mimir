@@ -16,7 +16,7 @@ Settings :: struct {
 	system_prompt:             string `json:"system_prompt"`,
 	max_turns:                 int    `json:"max_turns"`,
 	timeout_secs:              i64    `json:"timeout_secs"`,
-	stream_idle_timeout_secs:  i64    `json:"stream_idle_timeout_secs,omitempty"`,
+	stream_idle_timeout_secs:  i64    `json:"stream_idle_timeout_secs"`,
 	tools_disabled:            bool   `json:"tools_disabled"`,
 	compaction_disabled:       bool   `json:"compaction_disabled,omitempty"`,
 	compaction_reserve_tokens: i64    `json:"compaction_reserve_tokens,omitempty"`,

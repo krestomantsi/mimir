@@ -920,6 +920,8 @@ Stream_Ctx :: struct {
 	saw_terminal:           bool,
 	saw_done_sentinel:      bool,
 	got_first_progress:     bool,
+	saw_thinking:           bool,
+	has_output:             bool,
 	thinking_block_open:    bool,
 	thinking_sig_complete:  bool,
 	start_tick:             time.Tick,
@@ -1132,16 +1134,19 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 		if len(think) == 0 { think = msg.reasoning_text }
 		if len(think) == 0 { think = msg.reasoning }
 		if len(think) > 0 {
+			s.saw_thinking = true
 			stream_mark_progress(s)
 			strings.write_string(&app.stream_think, think)
 			if !s.silent { ui_stream_thinking(app, think) }
 		}
 		if len(msg.reasoning_opaque) > 0 {
+			s.saw_thinking = true
 			stream_mark_progress(s)
 			s.thinking_sig_complete = true
 			strings.write_string(&s.sig_buf, msg.reasoning_opaque)
 		}
 		if len(msg.content) > 0 {
+			s.has_output = true
 			stream_mark_progress(s)
 			strings.write_string(&app.stream_text, msg.content)
 			if !s.silent { ui_stream_text(app, msg.content) }
@@ -1153,18 +1158,22 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 			}
 			slot := ensure_call_slot(s, idx)
 			if len(tc.id) > 0 {
+				s.has_output = true
 				slot.id = strings.clone(tc.id, context.temp_allocator)
 				stream_mark_progress(s)
 			}
 			if len(tc.function.name) > 0 {
+				s.has_output = true
 				slot.name = strings.clone(tc.function.name, context.temp_allocator)
 				stream_mark_progress(s)
 			}
 			if len(tc.function.arguments) > 0 {
+				s.has_output = true
 				stream_mark_progress(s)
 				strings.write_string(&slot.args, tc.function.arguments)
 			}
 			if len(tc.extra_content.google.thought_signature) > 0 {
+				s.has_output = true
 				slot.thought_sig = strings.clone(tc.extra_content.google.thought_signature, context.temp_allocator)
 				stream_mark_progress(s)
 			}
@@ -1243,23 +1252,28 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 		switch ev.type {
 		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta":
 			if len(ev.delta) > 0 {
+				s.saw_thinking = true
 				stream_mark_progress(s)
 				strings.write_string(&app.stream_think, ev.delta)
 				if !s.silent { ui_stream_thinking(app, ev.delta) }
 			}
 		case "response.output_text.delta":
 			if len(ev.delta) > 0 {
+				s.has_output = true
 				stream_mark_progress(s)
 				strings.write_string(&app.stream_text, ev.delta)
 				if !s.silent { ui_stream_text(app, ev.delta) }
 			}
 		case "response.function_call_arguments.delta":
 			if len(ev.delta) > 0 {
+				s.has_output = true
 				stream_mark_progress(s)
 			}
 		case "response.reasoning_summary_part.added",
-		     "response.reasoning_summary_text.done",
-		     "response.output_item.added",
+		     "response.reasoning_summary_text.done":
+			s.saw_thinking = true
+			stream_mark_progress(s)
+		case "response.output_item.added",
 		     "response.content_part.added",
 		     "response.content_part.done",
 		     "response.function_call_arguments.done":
@@ -1267,6 +1281,7 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 		case "response.output_item.done":
 			stream_mark_progress(s)
 			if ev.item.type == "function_call" && len(ev.item.name) > 0 {
+				s.has_output = true
 				slot := ensure_call_slot(s, len(s.calls))
 				slot.id = strings.clone(ev.item.call_id, context.temp_allocator)
 				slot.name = strings.clone(ev.item.name, context.temp_allocator)
@@ -1364,16 +1379,22 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 		case "content_block_start":
 			switch ev.content_block.type {
 			case "tool_use":
+				s.has_output = true
 				stream_mark_progress(s)
 				s.cur_block_idx = len(s.calls)
 				slot := ensure_call_slot(s, s.cur_block_idx)
 				slot.id = strings.clone(ev.content_block.id, context.temp_allocator)
 				slot.name = strings.clone(ev.content_block.name, context.temp_allocator)
 			case "thinking":
+				s.saw_thinking = true
 				stream_mark_progress(s)
 				s.thinking_block_open = true
 				s.thinking_sig_complete = false
-			case "redacted_thinking", "text":
+			case "redacted_thinking":
+				s.saw_thinking = true
+				stream_mark_progress(s)
+			case "text":
+				s.has_output = true
 				stream_mark_progress(s)
 			}
 		case "content_block_stop":
@@ -1388,23 +1409,27 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			switch ev.delta.type {
 			case "thinking_delta":
 				if len(ev.delta.thinking) > 0 {
+					s.saw_thinking = true
 					stream_mark_progress(s)
 					strings.write_string(&app.stream_think, ev.delta.thinking)
 					if !s.silent { ui_stream_thinking(app, ev.delta.thinking) }
 				}
 			case "signature_delta":
 				if len(ev.delta.signature) > 0 {
+					s.saw_thinking = true
 					stream_mark_progress(s)
 					strings.write_string(&s.sig_buf, ev.delta.signature)
 				}
 			case "text_delta":
 				if len(ev.delta.text) > 0 {
+					s.has_output = true
 					stream_mark_progress(s)
 					strings.write_string(&app.stream_text, ev.delta.text)
 					if !s.silent { ui_stream_text(app, ev.delta.text) }
 				}
 			case "input_json_delta":
 				if len(ev.delta.partial_json) > 0 {
+					s.has_output = true
 					stream_mark_progress(s)
 				}
 				if s.cur_block_idx >= 0 && s.cur_block_idx < len(s.calls) {
@@ -1487,8 +1512,11 @@ sse_on_chunk :: proc(chunk: []byte, userdata: rawptr) -> bool {
 // Evaluate monotonic stream watchdog deadlines (zero timers/allocations).
 // Before first meaningful content/tool delta -> first_event_timeout_ms;
 // After streaming begins -> idle_timeout_ms between semantic progress events,
-// extended to max(2x idle_timeout_ms, first_event_timeout_ms) while the server
-// is actively sending keepalive bytes (e.g., Anthropic pings or SSE comments).
+// extended to max(2x idle_timeout_ms, first_event_timeout_ms) when:
+//   - the server is actively sending keepalive bytes (e.g., Anthropic pings / SSE comments), OR
+//   - only reasoning/thinking has arrived so far with no visible output/tool calls yet
+//     (e.g., Gemini on Copilot /chat/completions buffering a large `write` tool_calls JSON
+//     server-side with zero SSE bytes while OS TCP keepalive guards against dead sockets).
 stream_check_watchdog :: proc(s: ^Stream_Ctx, now: time.Tick) -> Stream_Abort_Reason {
 	if !s.got_first_progress {
 		if s.first_event_timeout_ms > 0 {
@@ -1503,8 +1531,9 @@ stream_check_watchdog :: proc(s: ^Stream_Ctx, now: time.Tick) -> Stream_Abort_Re
 		idle_ms := i64(time.duration_milliseconds(time.tick_diff(s.last_progress_tick, now)))
 		if idle_ms >= s.idle_timeout_ms {
 			byte_idle_ms := i64(time.duration_milliseconds(time.tick_diff(s.last_byte_tick, now)))
+			pre_output_reasoning := s.saw_thinking && !s.has_output
 			semantic_limit_ms := s.idle_timeout_ms
-			if byte_idle_ms < s.idle_timeout_ms {
+			if byte_idle_ms < s.idle_timeout_ms || pre_output_reasoning {
 				semantic_limit_ms = max(s.idle_timeout_ms * 2, s.first_event_timeout_ms)
 			}
 			if idle_ms >= semantic_limit_ms {
@@ -1742,6 +1771,7 @@ execute_streaming_request :: proc(
 	auth_refreshed := false
 	empty_retries := 0
 	thinking_drop_retries := 0
+	timeout_scale: i64 = 1
 
 	for attempt := 0; attempt <= MAX_HTTP_RETRIES; attempt += 1 {
 		url := fmt.tprintf("%s%s", provider_base_url(app), path)
@@ -1749,6 +1779,12 @@ execute_streaming_request :: proc(
 
 		strings.builder_reset(&app.stream_think)
 		strings.builder_reset(&app.stream_text)
+
+		base_idle_ms := i64(app.idle_timeout_secs) * 1000 if app.idle_timeout_secs > 0 else 0
+		base_first_ms := i64(app.timeout_secs) * 1000 if app.timeout_secs > 0 else 0
+		if base_first_ms > 0 && base_idle_ms > base_first_ms {
+			base_first_ms = base_idle_ms
+		}
 
 		now_tick := time.tick_now()
 		s = Stream_Ctx {
@@ -1763,8 +1799,8 @@ execute_streaming_request :: proc(
 			start_tick             = now_tick,
 			last_progress_tick     = now_tick,
 			last_byte_tick         = now_tick,
-			first_event_timeout_ms = i64(app.timeout_secs) * 1000 if app.timeout_secs > 0 else 0,
-			idle_timeout_ms        = i64(app.idle_timeout_secs) * 1000 if app.idle_timeout_secs > 0 else 0,
+			first_event_timeout_ms = base_first_ms * timeout_scale,
+			idle_timeout_ms        = base_idle_ms * timeout_scale,
 		}
 
 		// Disable libcurl's total wall-clock timeout (timeout_secs = 0) so long actively-streaming
@@ -1801,13 +1837,21 @@ execute_streaming_request :: proc(
 		is_transient_stream_err := false
 		switch s.abort_reason {
 		case .First_Event_Timeout:
-			herr = fmt.tprintf("timed out waiting for first event (%ds)", app.timeout_secs)
+			elapsed_s := max(i64(time.duration_seconds(time.tick_since(s.start_tick))), s.first_event_timeout_ms / 1000)
+			herr = fmt.tprintf("timed out waiting for first event (%ds)", elapsed_s)
 			is_transient_stream_err = true
 			app.force_fresh_connect = true
+			timeout_scale = 2
 		case .Idle_Stall:
-			herr = fmt.tprintf("stream idle timeout (no progress for %ds)", app.idle_timeout_secs)
+			idle_s := max(i64(time.duration_seconds(time.tick_since(s.last_progress_tick))), s.idle_timeout_ms / 1000)
+			if s.saw_thinking && !s.has_output {
+				herr = fmt.tprintf("stream idle timeout (no progress for %ds after thinking)", idle_s)
+			} else {
+				herr = fmt.tprintf("stream idle timeout (no progress for %ds)", idle_s)
+			}
 			is_transient_stream_err = true
 			app.force_fresh_connect = true
+			timeout_scale = 2
 		case .In_Band_Error:
 			herr = fmt.tprintf("stream error: %s", s.in_band_error)
 			is_transient_stream_err = is_retryable_in_band_error(s.in_band_status, s.in_band_error)

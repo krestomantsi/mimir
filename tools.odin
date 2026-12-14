@@ -61,8 +61,8 @@ default_tools :: proc() -> []Tool {
 		},
 		{
 			name        = "write",
-			description = "Create or overwrite a file atomically with the given content.",
-			schema_json = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`,
+			description = "Create or overwrite a file atomically with the given content (or pass append=true to append a chunk to an existing file).",
+			schema_json = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"}},"required":["path","content"]}`,
 			exec        = tool_write,
 		},
 		{
@@ -153,8 +153,8 @@ subagent_worker_tools :: proc() -> []Tool {
 		},
 		{
 			name        = "write",
-			description = "Create or overwrite a file atomically with the given content.",
-			schema_json = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}`,
+			description = "Create or overwrite a file atomically with the given content (or pass append=true to append a chunk to an existing file).",
+			schema_json = `{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},"append":{"type":"boolean"}},"required":["path","content"]}`,
 			exec        = tool_write,
 		},
 		{
@@ -916,6 +916,7 @@ tool_write :: proc(args_json: string, allocator: runtime.Allocator) -> (string, 
 	args: struct {
 		path:    string `json:"path"`,
 		content: string `json:"content"`,
+		append:  bool   `json:"append"`,
 	}
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid write arguments: %v", err, allocator = allocator), true
@@ -929,8 +930,23 @@ tool_write :: proc(args_json: string, allocator: runtime.Allocator) -> (string, 
 		_ = os.make_directory_all(dir)
 	}
 	perm: os.Permissions = {.Read_User, .Write_User, .Read_Group, .Read_Other}
+	exists := false
 	if info, serr := os.stat(target_path, context.temp_allocator); serr == nil {
 		perm = info.mode
+		exists = true
+	}
+	if args.append && exists {
+		existing, rerr := os.read_entire_file(target_path, context.temp_allocator)
+		if rerr != nil {
+			return fmt.aprintf("failed to read %s for append: %v", args.path, rerr, allocator = allocator), true
+		}
+		combined := make([]byte, len(existing) + len(args.content), context.temp_allocator)
+		copy(combined[:len(existing)], existing)
+		copy(combined[len(existing):], args.content)
+		if werr := atomic_write_file(target_path, combined, perm); werr != nil {
+			return fmt.aprintf("failed to append to %s: %v", args.path, werr, allocator = allocator), true
+		}
+		return fmt.aprintf("appended %d bytes to %s (total %d bytes)", len(args.content), args.path, len(combined), allocator = allocator), false
 	}
 	if werr := atomic_write_file(target_path, transmute([]byte)args.content, perm); werr != nil {
 		return fmt.aprintf("failed to write %s: %v", args.path, werr, allocator = allocator), true

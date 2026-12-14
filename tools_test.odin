@@ -1,5 +1,6 @@
 package mimir
 
+import "core:c"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
@@ -563,7 +564,105 @@ test_stream_watchdog_and_progress_events :: proc(t: ^testing.T) {
 		// Zombie ping-only stream still aborts at the 180s semantic ceiling
 		s.last_byte_tick = time.Tick{_nsec = base._nsec + 175 * i64(time.Second)}
 		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 180 * i64(time.Second)}), Stream_Abort_Reason.Idle_Stall)
+
+		// Pre-output reasoning / server-buffered tool-call phase (saw_thinking && !has_output):
+		// even with zero keepalive bytes (like Gemini on Copilot /chat/completions buffering a huge
+		// write tool call), semantic timeout extends to max(2*idle_timeout_ms, first_event_timeout_ms)
+		s2 := Stream_Ctx{
+			start_tick             = base,
+			last_progress_tick     = base,
+			last_byte_tick         = base,
+			first_event_timeout_ms = 300_000,
+			idle_timeout_ms        = 300_000,
+			got_first_progress     = true,
+			saw_thinking           = true,
+			has_output             = false,
+		}
+		testing.expect_value(t, stream_check_watchdog(&s2, time.Tick{_nsec = base._nsec + 350 * i64(time.Second)}), Stream_Abort_Reason.None)
+		testing.expect_value(t, stream_check_watchdog(&s2, time.Tick{_nsec = base._nsec + 599 * i64(time.Second)}), Stream_Abort_Reason.None)
+		testing.expect_value(t, stream_check_watchdog(&s2, time.Tick{_nsec = base._nsec + 600 * i64(time.Second)}), Stream_Abort_Reason.Idle_Stall)
+
+		// Once visible output or tool call chunks start arriving, normal idle_timeout_ms applies again
+		s2.has_output = true
+		testing.expect_value(t, stream_check_watchdog(&s2, time.Tick{_nsec = base._nsec + 300 * i64(time.Second)}), Stream_Abort_Reason.Idle_Stall)
 	}
+
+	// 4. Chat SSE: reasoning_text marks saw_thinking without has_output; tool_calls marks has_output
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Chat,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"choices":[{"delta":{"role":"assistant","reasoning_text":"deriving Green identity"}}]}`)
+		testing.expect(t, s.got_first_progress)
+		testing.expect(t, s.saw_thinking)
+		testing.expect(t, !s.has_output)
+
+		sse_handle_line(&s, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"write","arguments":"{\"path\":\"a.typ\"}"}}]}}]}`)
+		testing.expect(t, s.has_output)
+	}
+}
+
+@(test)
+test_write_append_and_timeout_flags :: proc(t: ^testing.T) {
+	// 1. write(append=true) creates and appends chunks atomically
+	dir, derr := os.make_directory_temp("", "mimir_write_append_test_*", context.temp_allocator)
+	testing.expect(t, derr == nil, "failed to create temp dir")
+	defer _ = os.remove_all(dir)
+	tools := default_tools()
+
+	Write_Args :: struct {
+		path:    string `json:"path"`,
+		content: string `json:"content"`,
+		append:  bool   `json:"append,omitempty"`,
+	}
+
+	fpath, _ := filepath.join({dir, "doc.typ"}, context.temp_allocator)
+	out1, err1 := dispatch_tool(
+		tools,
+		Tool_Call{name = "write", arguments = to_json(Write_Args{path = fpath, content = "= Part 1\n"})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !err1, out1)
+
+	out2, err2 := dispatch_tool(
+		tools,
+		Tool_Call{name = "write", arguments = to_json(Write_Args{path = fpath, content = "= Part 2\n", append = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, !err2, out2)
+	testing.expect(t, strings.contains(out2, "appended"))
+
+	raw, rerr := os.read_entire_file(fpath, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect_value(t, string(raw), "= Part 1\n= Part 2\n")
+
+	// 2. --timeout and --idle-timeout flags + zero idle timeout persistence
+	app: App
+	app.timeout_secs = DEFAULT_TIMEOUT_SECS
+	app.idle_timeout_secs = DEFAULT_STREAM_IDLE_TIMEOUT_SECS
+	_, ok := parse_agent_flags(&app, {"--timeout", "240", "--idle-timeout", "0"})
+	testing.expect(t, ok)
+	testing.expect_value(t, app.timeout_secs, c.long(240))
+	testing.expect_value(t, app.idle_timeout_secs, c.long(0))
+
+	// Persisting stream_idle_timeout_secs=0 must NOT be omitted by json.marshal
+	sf_path, _ := filepath.join({dir, "settings.json"}, context.temp_allocator)
+	s_data, merr := json.marshal(Settings{timeout_secs = 240, stream_idle_timeout_secs = 0}, {pretty = true}, context.temp_allocator)
+	testing.expect(t, merr == nil)
+	testing.expect(t, strings.contains(string(s_data), `"stream_idle_timeout_secs"`))
+	testing.expect(t, os.write_entire_file(sf_path, s_data) == nil)
+
+	app2: App
+	app2.timeout_secs = DEFAULT_TIMEOUT_SECS
+	app2.idle_timeout_secs = DEFAULT_STREAM_IDLE_TIMEOUT_SECS
+	testing.expect(t, settings_apply_file(&app2, sf_path))
+	testing.expect_value(t, app2.timeout_secs, c.long(240))
+	testing.expect_value(t, app2.idle_timeout_secs, c.long(0))
 }
 
 @(test)

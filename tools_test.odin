@@ -490,6 +490,83 @@ test_sse_in_band_errors_and_terminal_detection :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_stream_watchdog_and_progress_events :: proc(t: ^testing.T) {
+	app: App
+	app.stream_think = strings.builder_make(context.temp_allocator)
+	app.stream_text = strings.builder_make(context.temp_allocator)
+
+	// 1. Responses API: reasoning/lifecycle events mark semantic progress
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Responses,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"type":"response.output_item.added"}`)
+		testing.expect(t, s.got_first_progress, "response.output_item.added should mark progress")
+
+		s.got_first_progress = false
+		sse_handle_line(&s, `data: {"type":"response.reasoning_text.delta","delta":"step 1"}`)
+		testing.expect(t, s.got_first_progress, "response.reasoning_text.delta should mark progress")
+		testing.expect(t, strings.contains(strings.to_string(app.stream_think), "step 1"))
+	}
+
+	// 2. Anthropic Messages: thinking block completion tracks thinking_sig_complete
+	{
+		s := Stream_Ctx{
+			app           = &app,
+			api           = .Messages,
+			silent        = true,
+			calls         = make([dynamic]Pending_Call_Buf, 0, 2, context.temp_allocator),
+			sig_buf       = strings.builder_make(context.temp_allocator),
+			cur_block_idx = -1,
+		}
+		sse_handle_line(&s, `data: {"type":"content_block_start","content_block":{"type":"thinking"}}`)
+		testing.expect(t, s.got_first_progress, "thinking content_block_start should mark progress")
+		testing.expect(t, s.thinking_block_open)
+		testing.expect(t, !s.thinking_sig_complete)
+
+		sse_handle_line(&s, `data: {"type":"content_block_delta","delta":{"type":"signature_delta","signature":"abc123"}}`)
+		testing.expect(t, !s.thinking_sig_complete, "signature must not be marked complete before content_block_stop")
+
+		sse_handle_line(&s, `data: {"type":"content_block_stop"}`)
+		testing.expect(t, !s.thinking_block_open)
+		testing.expect(t, s.thinking_sig_complete, "content_block_stop should finalize thinking signature")
+	}
+
+	// 3. Watchdog: first-event timeout, dead-socket idle timeout, keepalive extension, and zombie cutoff
+	{
+		base := time.Tick{_nsec = 1_000_000_000_000}
+		s := Stream_Ctx{
+			start_tick             = base,
+			last_progress_tick     = base,
+			last_byte_tick         = base,
+			first_event_timeout_ms = 180_000,
+			idle_timeout_ms        = 90_000,
+		}
+		// Before first progress: ok at 179s, aborts at 180s
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 179 * i64(time.Second)}), Stream_Abort_Reason.None)
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 180 * i64(time.Second)}), Stream_Abort_Reason.First_Event_Timeout)
+
+		// After first progress: dead socket (no bytes) aborts at 90s
+		s.got_first_progress = true
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 89 * i64(time.Second)}), Stream_Abort_Reason.None)
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 90 * i64(time.Second)}), Stream_Abort_Reason.Idle_Stall)
+
+		// With active keepalive bytes arriving at 110s, semantic timeout extends to max(2*90s, 180s) = 180s
+		s.last_byte_tick = time.Tick{_nsec = base._nsec + 110 * i64(time.Second)}
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 120 * i64(time.Second)}), Stream_Abort_Reason.None)
+
+		// Zombie ping-only stream still aborts at the 180s semantic ceiling
+		s.last_byte_tick = time.Tick{_nsec = base._nsec + 175 * i64(time.Second)}
+		testing.expect_value(t, stream_check_watchdog(&s, time.Tick{_nsec = base._nsec + 180 * i64(time.Second)}), Stream_Abort_Reason.Idle_Stall)
+	}
+}
+
+@(test)
 test_bash_timeout_and_normal_exit :: proc(t: ^testing.T) {
 	tools := default_tools()
 

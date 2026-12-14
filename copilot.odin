@@ -920,8 +920,11 @@ Stream_Ctx :: struct {
 	saw_terminal:           bool,
 	saw_done_sentinel:      bool,
 	got_first_progress:     bool,
+	thinking_block_open:    bool,
+	thinking_sig_complete:  bool,
 	start_tick:             time.Tick,
 	last_progress_tick:     time.Tick,
+	last_byte_tick:         time.Tick,
 	first_event_timeout_ms: i64,
 	idle_timeout_ms:        i64,
 	abort_reason:           Stream_Abort_Reason,
@@ -1135,6 +1138,7 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 		}
 		if len(msg.reasoning_opaque) > 0 {
 			stream_mark_progress(s)
+			s.thinking_sig_complete = true
 			strings.write_string(&s.sig_buf, msg.reasoning_opaque)
 		}
 		if len(msg.content) > 0 {
@@ -1148,7 +1152,10 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 				idx = ti
 			}
 			slot := ensure_call_slot(s, idx)
-			if len(tc.id) > 0            { slot.id = strings.clone(tc.id, context.temp_allocator) }
+			if len(tc.id) > 0 {
+				slot.id = strings.clone(tc.id, context.temp_allocator)
+				stream_mark_progress(s)
+			}
 			if len(tc.function.name) > 0 {
 				slot.name = strings.clone(tc.function.name, context.temp_allocator)
 				stream_mark_progress(s)
@@ -1159,6 +1166,7 @@ parse_chat_completion_json :: proc(s: ^Stream_Ctx, data: string) {
 			}
 			if len(tc.extra_content.google.thought_signature) > 0 {
 				slot.thought_sig = strings.clone(tc.extra_content.google.thought_signature, context.temp_allocator)
+				stream_mark_progress(s)
 			}
 		}
 	}
@@ -1233,7 +1241,7 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			return
 		}
 		switch ev.type {
-		case "response.reasoning_summary_text.delta":
+		case "response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta":
 			if len(ev.delta) > 0 {
 				stream_mark_progress(s)
 				strings.write_string(&app.stream_think, ev.delta)
@@ -1249,9 +1257,16 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 			if len(ev.delta) > 0 {
 				stream_mark_progress(s)
 			}
+		case "response.reasoning_summary_part.added",
+		     "response.reasoning_summary_text.done",
+		     "response.output_item.added",
+		     "response.content_part.added",
+		     "response.content_part.done",
+		     "response.function_call_arguments.done":
+			stream_mark_progress(s)
 		case "response.output_item.done":
+			stream_mark_progress(s)
 			if ev.item.type == "function_call" && len(ev.item.name) > 0 {
-				stream_mark_progress(s)
 				slot := ensure_call_slot(s, len(s.calls))
 				slot.id = strings.clone(ev.item.call_id, context.temp_allocator)
 				slot.name = strings.clone(ev.item.name, context.temp_allocator)
@@ -1347,12 +1362,27 @@ sse_handle_line :: proc(s: ^Stream_Ctx, line: string) {
 				s.usage_seen = true
 			}
 		case "content_block_start":
-			if ev.content_block.type == "tool_use" {
+			switch ev.content_block.type {
+			case "tool_use":
 				stream_mark_progress(s)
 				s.cur_block_idx = len(s.calls)
 				slot := ensure_call_slot(s, s.cur_block_idx)
 				slot.id = strings.clone(ev.content_block.id, context.temp_allocator)
 				slot.name = strings.clone(ev.content_block.name, context.temp_allocator)
+			case "thinking":
+				stream_mark_progress(s)
+				s.thinking_block_open = true
+				s.thinking_sig_complete = false
+			case "redacted_thinking", "text":
+				stream_mark_progress(s)
+			}
+		case "content_block_stop":
+			stream_mark_progress(s)
+			if s.thinking_block_open {
+				s.thinking_block_open = false
+				if strings.builder_len(s.sig_buf) > 0 {
+					s.thinking_sig_complete = true
+				}
 			}
 		case "content_block_delta":
 			switch ev.delta.type {
@@ -1430,6 +1460,9 @@ sse_on_chunk :: proc(chunk: []byte, userdata: rawptr) -> bool {
 	if s.abort_reason != .None {
 		return false
 	}
+	if len(chunk) > 0 {
+		s.last_byte_tick = time.tick_now()
+	}
 	if !s.got_sse {
 		append(&s.raw_body, ..chunk)
 	}
@@ -1451,6 +1484,37 @@ sse_on_chunk :: proc(chunk: []byte, userdata: rawptr) -> bool {
 	return s.abort_reason == .None
 }
 
+// Evaluate monotonic stream watchdog deadlines (zero timers/allocations).
+// Before first meaningful content/tool delta -> first_event_timeout_ms;
+// After streaming begins -> idle_timeout_ms between semantic progress events,
+// extended to max(2x idle_timeout_ms, first_event_timeout_ms) while the server
+// is actively sending keepalive bytes (e.g., Anthropic pings or SSE comments).
+stream_check_watchdog :: proc(s: ^Stream_Ctx, now: time.Tick) -> Stream_Abort_Reason {
+	if !s.got_first_progress {
+		if s.first_event_timeout_ms > 0 {
+			elapsed_ms := i64(time.duration_milliseconds(time.tick_diff(s.start_tick, now)))
+			if elapsed_ms >= s.first_event_timeout_ms {
+				return .First_Event_Timeout
+			}
+		}
+		return .None
+	}
+	if s.idle_timeout_ms > 0 {
+		idle_ms := i64(time.duration_milliseconds(time.tick_diff(s.last_progress_tick, now)))
+		if idle_ms >= s.idle_timeout_ms {
+			byte_idle_ms := i64(time.duration_milliseconds(time.tick_diff(s.last_byte_tick, now)))
+			semantic_limit_ms := s.idle_timeout_ms
+			if byte_idle_ms < s.idle_timeout_ms {
+				semantic_limit_ms = max(s.idle_timeout_ms * 2, s.first_event_timeout_ms)
+			}
+			if idle_ms >= semantic_limit_ms {
+				return .Idle_Stall
+			}
+		}
+	}
+	return .None
+}
+
 @(private = "file")
 sse_on_progress :: proc(userdata: rawptr) -> bool {
 	s := (^Stream_Ctx)(userdata)
@@ -1467,25 +1531,9 @@ sse_on_progress :: proc(userdata: rawptr) -> bool {
 	if s.abort_reason != .None {
 		return false
 	}
-	// Monotonic tick watchdog (zero timers/allocations):
-	// Before first meaningful content/tool delta -> first_event_timeout_ms;
-	// After streaming begins -> idle_timeout_ms between semantic progress events.
-	if !s.got_first_progress {
-		if s.first_event_timeout_ms > 0 {
-			elapsed_ms := i64(time.duration_milliseconds(time.tick_since(s.start_tick)))
-			if elapsed_ms >= s.first_event_timeout_ms {
-				s.abort_reason = .First_Event_Timeout
-				return false
-			}
-		}
-	} else {
-		if s.idle_timeout_ms > 0 {
-			idle_ms := i64(time.duration_milliseconds(time.tick_since(s.last_progress_tick)))
-			if idle_ms >= s.idle_timeout_ms {
-				s.abort_reason = .Idle_Stall
-				return false
-			}
-		}
+	if reason := stream_check_watchdog(s, time.tick_now()); reason != .None {
+		s.abort_reason = reason
+		return false
 	}
 	return true
 }
@@ -1571,7 +1619,7 @@ ensure_fresh_auth :: proc(app: ^App, force := false) -> bool {
 MAX_HTTP_RETRIES :: 5
 RETRY_BASE_DELAY_MS :: 1000
 RETRY_MAX_DELAY_MS :: 60_000
-DEFAULT_STREAM_IDLE_TIMEOUT_SECS :: c.long(90)
+DEFAULT_STREAM_IDLE_TIMEOUT_SECS :: c.long(300)
 MAX_EMPTY_COMPLETION_RETRIES :: 2
 MAX_THINKING_DROP_RETRIES :: 1
 MAX_STALL_CONTINUATIONS :: 2
@@ -1665,7 +1713,6 @@ retry_backoff_jittered_ms :: proc(attempt: int, retry_after_secs: f64, base_dela
 	return max(int(f64(base) * factor), 250)
 }
 
-@(private = "file")
 sleep_cancelable :: proc(app: ^App, total_ms: int) -> bool {
 	remaining := total_ms
 	for remaining > 0 {
@@ -1715,13 +1762,17 @@ execute_streaming_request :: proc(
 			cur_block_idx          = -1,
 			start_tick             = now_tick,
 			last_progress_tick     = now_tick,
+			last_byte_tick         = now_tick,
 			first_event_timeout_ms = i64(app.timeout_secs) * 1000 if app.timeout_secs > 0 else 0,
 			idle_timeout_ms        = i64(app.idle_timeout_secs) * 1000 if app.idle_timeout_secs > 0 else 0,
 		}
 
 		// Disable libcurl's total wall-clock timeout (timeout_secs = 0) so long actively-streaming
 		// responses are never killed mid-generation; first-event & idle watchdogs own deadlines.
-		// Reuse the warm pooled handle on attempt 0, and force a fresh socket on retries.
+		// Reuse the warm pooled handle on healthy attempts, and force a fresh socket on retries
+		// or immediately after a previous stall/transport abort.
+		use_fresh := attempt > 0 || app.force_fresh_connect
+		app.force_fresh_connect = false
 		resp, herr = http_request(
 			"POST",
 			url,
@@ -1732,7 +1783,7 @@ execute_streaming_request :: proc(
 			&s,
 			timeout_secs = 0,
 			reuse_handle = app.curl,
-			fresh_connect = attempt > 0,
+			fresh_connect = use_fresh,
 			allocator = context.temp_allocator,
 		)
 		if s.abort_reason == .None && len(s.line_buf) > 0 {
@@ -1752,18 +1803,24 @@ execute_streaming_request :: proc(
 		case .First_Event_Timeout:
 			herr = fmt.tprintf("timed out waiting for first event (%ds)", app.timeout_secs)
 			is_transient_stream_err = true
+			app.force_fresh_connect = true
 		case .Idle_Stall:
-			herr = fmt.tprintf("stream stalled (no progress for %ds)", app.idle_timeout_secs)
+			herr = fmt.tprintf("stream idle timeout (no progress for %ds)", app.idle_timeout_secs)
 			is_transient_stream_err = true
+			app.force_fresh_connect = true
 		case .In_Band_Error:
 			herr = fmt.tprintf("stream error: %s", s.in_band_error)
 			is_transient_stream_err = is_retryable_in_band_error(s.in_band_status, s.in_band_error)
 		case .None:
 			if len(herr) > 0 {
 				is_transient_stream_err = is_retryable_curl_code(resp.curl_code)
+				if is_transient_stream_err {
+					app.force_fresh_connect = true
+				}
 			} else if resp.status >= 200 && resp.status < 300 && s.got_sse && !s.saw_terminal && !s.saw_done_sentinel {
 				herr = "stream closed prematurely before terminal event"
 				is_transient_stream_err = true
+				app.force_fresh_connect = true
 			}
 		case .User_Cancelled:
 			return s, resp, "cancelled", false
@@ -1911,11 +1968,14 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 			app_record_turn_usage(app, s.usage)
 		}
 		alloc := app_session_allocator(app)
+		// Only persist thinking_sig when the thinking block cleanly completed so truncated
+		// signatures never trigger HTTP 400 errors on continuation turns.
+		think_sig := strings.clone(strings.to_string(s.sig_buf), alloc) if s.thinking_sig_complete else ""
 		turn = Turn {
 			role         = .Assistant,
 			text         = strings.clone(strings.to_string(app.stream_text), alloc),
 			thinking     = strings.clone(strings.to_string(app.stream_think), alloc),
-			thinking_sig = strings.clone(strings.to_string(s.sig_buf), alloc),
+			thinking_sig = think_sig,
 		}
 		return turn, strings.clone(herr, context.allocator), true
 	}

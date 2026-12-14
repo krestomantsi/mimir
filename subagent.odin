@@ -345,8 +345,20 @@ run_subagent_task :: proc(
 			}
 			if stall_continuations < MAX_STALL_CONTINUATIONS && !sync.atomic_load_explicit(&parent.cancel, .Relaxed) && !sync.atomic_load_explicit(&child.cancel, .Relaxed) {
 				stall_continuations += 1
-				ui_subagent_event(parent, label, fmt.tprintf("stream dropped (%s); continuing (%d/%d)", err, stall_continuations, MAX_STALL_CONTINUATIONS))
+				wait_ms := retry_backoff_jittered_ms(stall_continuations - 1, 0)
+				ui_subagent_event(
+					parent,
+					label,
+					fmt.tprintf("stream interrupted (%s); continuing in %.1fs (%d/%d)", err, f64(wait_ms) / 1000.0, stall_continuations, MAX_STALL_CONTINUATIONS),
+				)
 				delete(err, context.allocator)
+				if !sleep_cancelable(&child, wait_ms) {
+					ui_subagent_event(parent, label, "cancelled", is_error = true)
+					final_out = strings.clone("(subagent cancelled by user)", allocator)
+					final_err = true
+					completed = true
+					break
+				}
 				append(
 					&child.turns,
 					Turn{
@@ -357,6 +369,7 @@ run_subagent_task :: proc(
 						),
 					},
 				)
+				step -= 1
 				continue
 			}
 			ui_subagent_event(parent, label, fmt.tprintf("failed: %s", err), is_error = true)

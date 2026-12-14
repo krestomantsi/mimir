@@ -358,12 +358,13 @@ App :: struct {
 	task_capture:    Task_Input_Capture,
 
 	// In-flight streaming / tool execution & UI state
-	is_streaming:   bool,
-	is_running_tool: bool,
-	cancel:         bool,
-	stream_think:   strings.Builder,
-	stream_text:    strings.Builder,
-	ui:             UI_State,
+	is_streaming:        bool,
+	is_running_tool:     bool,
+	cancel:              bool,
+	force_fresh_connect: bool,
+	stream_think:        strings.Builder,
+	stream_text:         strings.Builder,
+	ui:                  UI_State,
 
 	// Session arena (cleared on /clear; temp_allocator is the per-turn arena)
 	session_arena:  mem.Dynamic_Arena,
@@ -766,13 +767,19 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 			}
 			if stall_continuations < MAX_STALL_CONTINUATIONS && !app_is_cancelled(app) {
 				stall_continuations += 1
+				wait_ms := retry_backoff_jittered_ms(stall_continuations - 1, 0)
 				ui_info(
 					app,
-					"connection dropped mid-response (%s); continuing (%d/%d)...",
+					"stream interrupted (%s); continuing in %.1fs (%d/%d)...",
 					err,
+					f64(wait_ms) / 1000.0,
 					stall_continuations,
 					MAX_STALL_CONTINUATIONS,
 				)
+				if !sleep_cancelable(app, wait_ms) {
+					ui_info(app, "cancelled")
+					return false
+				}
 				append(
 					&app.turns,
 					Turn{
@@ -783,6 +790,7 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 						),
 					},
 				)
+				step -= 1
 				continue
 			}
 			ui_error(app, err)

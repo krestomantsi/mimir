@@ -1411,6 +1411,108 @@ ui_format_markdown_line :: proc(
 	return strings.to_string(b)
 }
 
+// Renders a complete multi-line markdown block (fenced code, tables, display math, inline styles)
+// for TTY output — used when replaying restored sessions.
+ui_render_markdown_block :: proc(text: string, allocator := context.temp_allocator) -> string {
+	lines := strings.split_lines(text, context.temp_allocator)
+	out := strings.builder_make(allocator)
+	in_code := false
+	code_lang := ""
+	defer if len(code_lang) > 0 {
+		delete(code_lang, context.allocator)
+	}
+
+	table_rows := make([dynamic]string, 0, 8, context.temp_allocator)
+	in_math := false
+	math_delim := ""
+	math_indent := ""
+	math_lines := make([dynamic]string, 0, 8, context.temp_allocator)
+
+	write_line := proc(out: ^strings.Builder, s: string) {
+		if strings.builder_len(out^) > 0 {
+			strings.write_byte(out, '\n')
+		}
+		strings.write_string(out, s)
+	}
+
+	flush_table := proc(out: ^strings.Builder, rows: ^[dynamic]string, in_code: ^bool, code_lang: ^string) {
+		if len(rows^) == 0 {
+			return
+		}
+		if len(rows^) >= 2 {
+			formatted := ui_format_markdown_table(rows^[:], 0, context.temp_allocator)
+			if strings.builder_len(out^) > 0 {
+				strings.write_byte(out, '\n')
+			}
+			strings.write_string(out, formatted)
+		} else {
+			formatted := ui_format_markdown_line(rows^[0], in_code, context.temp_allocator, code_lang)
+			if strings.builder_len(out^) > 0 {
+				strings.write_byte(out, '\n')
+			}
+			strings.write_string(out, formatted)
+		}
+		clear(rows)
+	}
+
+	flush_math := proc(out: ^strings.Builder, mlines: ^[dynamic]string, indent: string) {
+		if len(mlines^) > 0 {
+			joined := strings.join(mlines^[:], "\n", context.temp_allocator)
+			formatted := ui_format_display_math(joined, indent, 0, context.temp_allocator)
+			if len(formatted) > 0 {
+				if strings.builder_len(out^) > 0 {
+					strings.write_byte(out, '\n')
+				}
+				strings.write_string(out, formatted)
+			}
+		}
+		clear(mlines)
+	}
+
+	for line in lines {
+		if !in_code {
+			if in_math {
+				trimmed := strings.trim_space(line)
+				if len(math_delim) > 0 && strings.has_suffix(trimmed, math_delim) {
+					before := strings.trim_space(trimmed[:len(trimmed) - len(math_delim)])
+					if len(before) > 0 {
+						append(&math_lines, before)
+					}
+					flush_math(&out, &math_lines, math_indent)
+					in_math = false
+					math_delim = ""
+					math_indent = ""
+				} else {
+					append(&math_lines, line)
+				}
+				continue
+			}
+			if indent, close_delim, rest_after, ok := ui_is_display_math_open(line); ok {
+				flush_table(&out, &table_rows, &in_code, &code_lang)
+				in_math = true
+				math_delim = close_delim
+				math_indent = indent
+				if len(rest_after) > 0 {
+					append(&math_lines, rest_after)
+				}
+				continue
+			}
+			if is_markdown_table_line(line) {
+				append(&table_rows, line)
+				continue
+			}
+		}
+		flush_table(&out, &table_rows, &in_code, &code_lang)
+		write_line(&out, ui_format_markdown_line(line, &in_code, context.temp_allocator, &code_lang))
+	}
+
+	if in_math || len(math_lines) > 0 {
+		flush_math(&out, &math_lines, math_indent)
+	}
+	flush_table(&out, &table_rows, &in_code, &code_lang)
+	return strings.to_string(out)
+}
+
 // Clear a streamed line that may have wrapped across multiple terminal rows before rewriting it styled.
 @(private = "file")
 ui_clear_streamed_line :: proc(raw_line: string) {

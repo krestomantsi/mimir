@@ -122,3 +122,27 @@ test_math_display_2d_boxes :: proc(t: ^testing.T) {
 	_ = math_render_inline(`\frac{a}{ \begin{pmatrix} 1 & 2 \left( {{{{{`)
 	_ = math_render_display_box(`\sqrt{\frac{1}{ \left[`)
 }
+
+@(test)
+test_render_markdown_block_replay :: proc(t: ^testing.T) {
+	md := strings.join({
+		"# Recap",
+		"Inline $E = mc^2$ and **bold**.",
+		"$$",
+		`\frac{1}{2} + \frac{1}{3}`,
+		"$$",
+		"| A | B |",
+		"|---|---|",
+		"| 1 | 2 |",
+		"```odin",
+		"proc main() {}",
+		"```",
+	}, "\n", context.temp_allocator)
+
+	out := ui_render_markdown_block(md, context.temp_allocator)
+	testing.expect(t, strings.contains(out, "Recap"), out)
+	testing.expect(t, strings.contains(out, "E = mc²"), out)
+	testing.expect(t, strings.contains(out, "───"), out) // 2D fraction bar
+	testing.expect(t, strings.contains(out, "╭") && strings.contains(out, "┴") && strings.contains(out, "╯"), out) // table borders
+	testing.expect(t, strings.contains(out, ANSI_PURPLE) && strings.contains(out, "proc"), out) // syntax highlighted code
+}

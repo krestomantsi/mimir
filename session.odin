@@ -774,41 +774,88 @@ session_export_file :: proc(app: ^App, raw_path := "") -> (out_path: string, err
 	return strings.clone(target, context.temp_allocator), ""
 }
 
-print_restored_history :: proc(app: ^App, max_items := 6) {
+print_restored_history :: proc(app: ^App) {
 	if len(app.turns) == 0 {
 		return
 	}
-	// Show the last few user/assistant messages as a brief recap.
-	shown := make([dynamic]int, 0, max_items, context.temp_allocator)
-	for i := len(app.turns) - 1; i >= 0 && len(shown) < max_items; i -= 1 {
-		t := app.turns[i]
-		if (t.role == .User || t.role == .Assistant) && len(strings.trim_space(t.text)) > 0 {
-			append(&shown, i)
-		}
-	}
-	if len(shown) == 0 {
-		return
-	}
+	sid := app.session_id if len(app.session_id) > 0 else "session"
 	if app.ui.is_tty {
-		fmt.printf("%s── recent restored messages ──%s\n", ANSI_MUTED, ANSI_RESET)
+		fmt.printf("\n%s── restored session %s (%d turns) ──%s\n", ANSI_MUTED, sid, len(app.turns), ANSI_RESET)
 	} else {
-		ui_info(app, "--- recent restored messages ---")
+		fmt.printf("--- restored session %s (%d turns) ---\n", sid, len(app.turns))
 	}
-	for i := len(shown) - 1; i >= 0; i -= 1 {
-		t := app.turns[shown[i]]
-		preview := strings.trim_space(t.text)
-		if nl := strings.index_byte(preview, '\n'); nl >= 0 {
-			preview = fmt.tprintf("%s…", preview[:nl])
+
+	for t in app.turns {
+		switch t.role {
+		case .User:
+			text := strings.trim_space(t.text)
+			if len(text) == 0 {
+				continue
+			}
+			if app.ui.is_tty {
+				fmt.printf("\n%s%syou>%s %s\n", ANSI_CYAN, ANSI_BOLD, ANSI_RESET, text)
+			} else {
+				fmt.printf("\nyou> %s\n", text)
+			}
+		case .Assistant:
+			think := strings.trim_space(t.thinking)
+			text := strings.trim_space(t.text)
+			if len(think) == 0 && len(text) == 0 && len(t.tool_calls) == 0 {
+				continue
+			}
+			if len(think) > 0 {
+				tlines := strings.count(think, "\n") + 1
+				if app.ui.is_tty {
+					fmt.printf("%s╭─ thinking (%d line%s)%s\n", ANSI_MUTED, tlines, "s" if tlines != 1 else "", ANSI_RESET)
+				} else {
+					fmt.printf("[thinking: %d lines]\n", tlines)
+				}
+			}
+			if len(text) > 0 {
+				if app.ui.is_tty {
+					rendered := ui_render_markdown_block(text, context.temp_allocator)
+					fmt.printf("\n%s\n", rendered)
+				} else {
+					fmt.printf("\n%s\n", text)
+				}
+			}
+			for tc in t.tool_calls {
+				args_preview := strings.trim_space(tc.arguments)
+				if len(args_preview) > 100 {
+					args_preview = fmt.tprintf("%s…", args_preview[:100])
+				}
+				if app.ui.is_tty {
+					fmt.printf("  %s⚙ %s%s %s%s%s\n", ANSI_YELLOW, tc.name, ANSI_RESET, ANSI_MUTED, args_preview, ANSI_RESET)
+				} else {
+					fmt.printf("  [tool] %s %s\n", tc.name, args_preview)
+				}
+			}
+		case .Tool_Result:
+			out_text := strings.trim_space(t.text)
+			n_lines := strings.count(out_text, "\n") + 1 if len(out_text) > 0 else 0
+			if app.ui.is_tty {
+				if t.is_error {
+					first_ln := out_text
+					if nl := strings.index_byte(first_ln, '\n'); nl >= 0 {
+						first_ln = first_ln[:nl]
+					}
+					if len(first_ln) > 100 {
+						first_ln = fmt.tprintf("%s…", first_ln[:100])
+					}
+					fmt.printf("  %s✗ %s%s %s%s%s\n", ANSI_RED, t.tool_name, ANSI_RESET, ANSI_MUTED, first_ln, ANSI_RESET)
+				} else {
+					fmt.printf("  %s✓ %s%s %s(%d line%s)%s\n", ANSI_GREEN, t.tool_name, ANSI_RESET, ANSI_MUTED, n_lines, "s" if n_lines != 1 else "", ANSI_RESET)
+				}
+			} else {
+				status := "err" if t.is_error else "ok"
+				fmt.printf("  [%s] %s (%d lines)\n", status, t.tool_name, n_lines)
+			}
 		}
-		if len(preview) > 100 {
-			preview = fmt.tprintf("%s…", preview[:100])
-		}
-		label := "you" if t.role == .User else "mimir"
-		if app.ui.is_tty {
-			color := ANSI_CYAN if t.role == .User else ANSI_PURPLE
-			fmt.printf("  %s│%s %s%-5s%s  %s%s%s\n", ANSI_MUTED, ANSI_RESET, color, label, ANSI_RESET, ANSI_FG_GRAY, preview, ANSI_RESET)
-		} else {
-			fmt.printf("  %s: %s\n", label, preview)
-		}
+	}
+
+	if app.ui.is_tty {
+		fmt.printf("\n%s── end of restored session ──%s\n\n", ANSI_MUTED, ANSI_RESET)
+	} else {
+		fmt.println("\n--- end of restored session ---")
 	}
 }

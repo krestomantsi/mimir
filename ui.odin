@@ -82,6 +82,11 @@ UI_State :: struct {
 	md_code_lang:          string,
 	md_table_rows:         [dynamic]string,
 	md_table_status_shown: bool,
+	md_in_math:            bool,
+	md_math_delim:         string,
+	md_math_indent:        string,
+	md_math_lines:         [dynamic]string,
+	md_math_status_shown:  bool,
 }
 
 ui_init :: proc() -> UI_State {
@@ -98,6 +103,7 @@ ui_init :: proc() -> UI_State {
 		is_tty        = is_term,
 		md_line_buf   = strings.builder_make(context.allocator),
 		md_table_rows = make([dynamic]string, 0, 16, context.allocator),
+		md_math_lines = make([dynamic]string, 0, 8, context.allocator),
 	}
 }
 
@@ -107,6 +113,14 @@ ui_destroy :: proc(ui: ^UI_State) {
 		delete(row, context.allocator)
 	}
 	delete(ui.md_table_rows)
+	for line in ui.md_math_lines {
+		delete(line, context.allocator)
+	}
+	delete(ui.md_math_lines)
+	if len(ui.md_math_indent) > 0 {
+		delete(ui.md_math_indent, context.allocator)
+		ui.md_math_indent = ""
+	}
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
 		ui.md_code_lang = ""
@@ -212,6 +226,17 @@ ui_stream_begin :: proc(app: ^App) {
 	}
 	clear(&ui.md_table_rows)
 	ui.md_table_status_shown = false
+	for line in ui.md_math_lines {
+		delete(line, context.allocator)
+	}
+	clear(&ui.md_math_lines)
+	ui.md_in_math = false
+	ui.md_math_delim = ""
+	ui.md_math_status_shown = false
+	if len(ui.md_math_indent) > 0 {
+		delete(ui.md_math_indent, context.allocator)
+		ui.md_math_indent = ""
+	}
 	ui.md_in_code = false
 	if len(ui.md_code_lang) > 0 {
 		delete(ui.md_code_lang, context.allocator)
@@ -537,6 +562,41 @@ ui_highlight_code_line :: proc(line: string, lang: string, b: ^strings.Builder) 
 }
 
 @(private = "file")
+find_inline_dollar_math :: proc(line: string, start: int) -> (close_idx: int, ok: bool) {
+	n := len(line)
+	if start >= n || line[start] != '$' {
+		return 0, false
+	}
+	// Avoid $$ display delimiters or $ followed by whitespace
+	if start + 1 >= n || line[start + 1] == '$' || line[start + 1] == ' ' || line[start + 1] == '\t' {
+		return 0, false
+	}
+	// Avoid matching inside identifiers or escaped \$
+	if start > 0 && (is_ident_char(line[start - 1]) || line[start - 1] == '\\') {
+		return 0, false
+	}
+	j := start + 1
+	for j < n {
+		if line[j] == '\\' && j + 1 < n {
+			j += 2
+			continue
+		}
+		if line[j] == '$' {
+			// Closing $ must not be preceded by whitespace or followed by $ or digit (e.g. $5,$10)
+			if j == start + 1 || line[j - 1] == ' ' || line[j - 1] == '\t' {
+				return 0, false
+			}
+			if j + 1 < n && (line[j + 1] == '$' || (line[j + 1] >= '0' && line[j + 1] <= '9')) {
+				return 0, false
+			}
+			return j, true
+		}
+		j += 1
+	}
+	return 0, false
+}
+
+@(private = "file")
 ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style := "") {
 	if len(base_style) > 0 {
 		strings.write_string(b, base_style)
@@ -544,6 +604,12 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 	i := 0
 	n := len(line)
 	for i < n {
+		// Escaped dollar sign: \$ -> $
+		if line[i] == '\\' && i + 1 < n && line[i + 1] == '$' {
+			strings.write_byte(b, '$')
+			i += 2
+			continue
+		}
 		// Inline code: `...`
 		if line[i] == '`' {
 			if close := strings.index_byte(line[i + 1:], '`'); close >= 0 {
@@ -555,6 +621,36 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 					strings.write_string(b, base_style)
 				}
 				i += close + 2
+				continue
+			}
+		}
+		// Inline LaTeX math: \( ... \)
+		if line[i] == '\\' && i + 1 < n && line[i + 1] == '(' {
+			if close := strings.index(line[i + 2:], `\)`); close > 0 {
+				expr := line[i + 2 : i + 2 + close]
+				rendered := math_render_inline(expr, context.temp_allocator)
+				strings.write_string(b, ANSI_SKY)
+				strings.write_string(b, rendered)
+				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
+				i += close + 4
+				continue
+			}
+		}
+		// Inline dollar math: $...$
+		if line[i] == '$' {
+			if close_idx, ok := find_inline_dollar_math(line, i); ok {
+				expr := line[i + 1 : close_idx]
+				rendered := math_render_inline(expr, context.temp_allocator)
+				strings.write_string(b, ANSI_SKY)
+				strings.write_string(b, rendered)
+				strings.write_string(b, ANSI_RESET)
+				if len(base_style) > 0 {
+					strings.write_string(b, base_style)
+				}
+				i = close_idx + 1
 				continue
 			}
 		}
@@ -1178,6 +1274,16 @@ ui_format_markdown_line :: proc(
 		ui_highlight_code_line(line, lang, &b)
 		return strings.to_string(b)
 	}
+	// Single-line display math: $$ ... $$ or \[ ... \]
+	trimmed_both := strings.trim_right(trimmed, " \t")
+	if len(trimmed_both) > 4 && strings.has_prefix(trimmed_both, "$$") && strings.has_suffix(trimmed_both, "$$") {
+		inner := trimmed_both[2 : len(trimmed_both) - 2]
+		return ui_format_display_math(inner, indent, 0, allocator)
+	}
+	if len(trimmed_both) > 4 && strings.has_prefix(trimmed_both, `\[`) && strings.has_suffix(trimmed_both, `\]`) {
+		inner := trimmed_both[2 : len(trimmed_both) - 2]
+		return ui_format_display_math(inner, indent, 0, allocator)
+	}
 	// Horizontal rules: --- / *** / ___
 	if is_markdown_hr(trimmed) {
 		hr_w := clamp(terminal_columns() - indent_len - 4, 20, 64)
@@ -1339,6 +1445,93 @@ ui_flush_stream_table_locked :: proc(ui: ^UI_State) {
 	clear(&ui.md_table_rows)
 }
 
+@(private = "file")
+ui_is_display_math_open :: proc(line: string) -> (indent: string, close_delim: string, rest: string, ok: bool) {
+	trimmed_l := strings.trim_left(line, " \t")
+	indent = line[:len(line) - len(trimmed_l)]
+	trimmed := strings.trim_right(trimmed_l, " \t")
+	if strings.has_prefix(trimmed, "$$") {
+		if len(trimmed) > 4 && strings.has_suffix(trimmed, "$$") {
+			return "", "", "", false // single-line display math handled by ui_format_markdown_line
+		}
+		return indent, "$$", strings.trim_space(trimmed[2:]), true
+	}
+	if strings.has_prefix(trimmed, `\[`) {
+		if len(trimmed) > 4 && strings.has_suffix(trimmed, `\]`) {
+			return "", "", "", false // single-line display math handled by ui_format_markdown_line
+		}
+		return indent, `\]`, strings.trim_space(trimmed[2:]), true
+	}
+	return "", "", "", false
+}
+
+@(private = "file")
+ui_flush_stream_math_locked :: proc(ui: ^UI_State) {
+	if ui.md_math_status_shown {
+		fmt.print(ANSI_CLR_LN)
+		ui.md_math_status_shown = false
+	}
+	if len(ui.md_math_lines) > 0 {
+		joined := strings.join(ui.md_math_lines[:], "\n", context.temp_allocator)
+		formatted := ui_format_display_math(joined, ui.md_math_indent, 0, context.temp_allocator)
+		if len(formatted) > 0 {
+			fmt.printf("%s\n", formatted)
+		}
+	}
+	for line in ui.md_math_lines {
+		delete(line, context.allocator)
+	}
+	clear(&ui.md_math_lines)
+	ui.md_in_math = false
+	ui.md_math_delim = ""
+	if len(ui.md_math_indent) > 0 {
+		delete(ui.md_math_indent, context.allocator)
+		ui.md_math_indent = ""
+	}
+}
+
+@(private = "file")
+ui_handle_stream_math_line_locked :: proc(ui: ^UI_State, full_line: string) -> bool {
+	if ui.md_in_code {
+		return false
+	}
+	if ui.md_in_math {
+		trimmed := strings.trim_space(full_line)
+		if len(ui.md_math_delim) > 0 && strings.has_suffix(trimmed, ui.md_math_delim) {
+			before := strings.trim_space(trimmed[:len(trimmed) - len(ui.md_math_delim)])
+			if len(before) > 0 {
+				append(&ui.md_math_lines, strings.clone(before, context.allocator))
+			}
+			ui_flush_stream_math_locked(ui)
+			return true
+		}
+		append(&ui.md_math_lines, strings.clone(full_line, context.allocator))
+		n_lines := len(ui.md_math_lines)
+		suffix := "s" if n_lines != 1 else ""
+		fmt.printf("%s│ math (%d line%s)…%s", ANSI_MUTED, n_lines, suffix, ANSI_RESET)
+		ui.md_math_status_shown = true
+		return true
+	}
+	if indent, close_delim, rest_after, ok := ui_is_display_math_open(full_line); ok {
+		ui_flush_stream_table_locked(ui)
+		ui.md_in_math = true
+		ui.md_math_delim = close_delim
+		if len(ui.md_math_indent) > 0 {
+			delete(ui.md_math_indent, context.allocator)
+		}
+		ui.md_math_indent = strings.clone(indent, context.allocator) if len(indent) > 0 else ""
+		if len(rest_after) > 0 {
+			append(&ui.md_math_lines, strings.clone(rest_after, context.allocator))
+		}
+		n_lines := len(ui.md_math_lines)
+		suffix := "s" if n_lines != 1 else ""
+		fmt.printf("%s│ math (%d line%s)…%s", ANSI_MUTED, n_lines, suffix, ANSI_RESET)
+		ui.md_math_status_shown = true
+		return true
+	}
+	return false
+}
+
 ui_stream_text :: proc(app: ^App, delta: string) {
 	sync.mutex_lock(&app.ui.mu)
 	defer sync.mutex_unlock(&app.ui.mu)
@@ -1374,15 +1567,18 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 	for len(rest) > 0 {
 		if nl := strings.index_byte(rest, '\n'); nl >= 0 {
 			already_printed := strings.to_string(ui.md_line_buf)
-			if ui.md_table_status_shown && len(already_printed) == 0 {
+			if (ui.md_table_status_shown || ui.md_math_status_shown) && len(already_printed) == 0 {
 				fmt.print(ANSI_CLR_LN)
 				ui.md_table_status_shown = false
+				ui.md_math_status_shown = false
 			} else {
 				ui_clear_streamed_line(already_printed)
 			}
 			strings.write_string(&ui.md_line_buf, rest[:nl])
 			full_line := strings.to_string(ui.md_line_buf)
-			if !ui.md_in_code && is_markdown_table_line(full_line) {
+			if ui_handle_stream_math_line_locked(ui, full_line) {
+				// handled by display math block buffering
+			} else if !ui.md_in_code && is_markdown_table_line(full_line) {
 				append(&ui.md_table_rows, strings.clone(full_line, context.allocator))
 				n_rows := len(ui.md_table_rows)
 				suffix := "s" if n_rows != 1 else ""
@@ -1396,9 +1592,10 @@ ui_stream_text :: proc(app: ^App, delta: string) {
 			strings.builder_reset(&ui.md_line_buf)
 			rest = rest[nl + 1:]
 		} else {
-			if ui.md_table_status_shown {
+			if ui.md_table_status_shown || ui.md_math_status_shown {
 				fmt.print(ANSI_CLR_LN)
 				ui.md_table_status_shown = false
+				ui.md_math_status_shown = false
 			}
 			strings.write_string(&ui.md_line_buf, rest)
 			if ui.md_in_code {
@@ -1429,7 +1626,11 @@ ui_stream_end :: proc(app: ^App) {
 		if ui.phase == .Text && ui.is_tty && strings.builder_len(ui.md_line_buf) > 0 {
 			full_line := strings.to_string(ui.md_line_buf)
 			ui_clear_streamed_line(full_line)
-			if !ui.md_in_code && is_markdown_table_line(full_line) {
+			if ui_handle_stream_math_line_locked(ui, full_line) {
+				if ui.md_in_math {
+					ui_flush_stream_math_locked(ui)
+				}
+			} else if !ui.md_in_code && is_markdown_table_line(full_line) {
 				append(&ui.md_table_rows, strings.clone(full_line, context.allocator))
 				ui_flush_stream_table_locked(ui)
 			} else {
@@ -1438,6 +1639,8 @@ ui_stream_end :: proc(app: ^App) {
 				fmt.printf("%s\n", formatted)
 			}
 			strings.builder_reset(&ui.md_line_buf)
+		} else if ui.phase == .Text && ui.is_tty && (ui.md_in_math || len(ui.md_math_lines) > 0) {
+			ui_flush_stream_math_locked(ui)
 		} else if ui.phase == .Text && ui.is_tty && len(ui.md_table_rows) > 0 {
 			ui_flush_stream_table_locked(ui)
 		} else if ui.phase == .Thinking {
@@ -1455,6 +1658,17 @@ ui_stream_end :: proc(app: ^App) {
 	}
 	clear(&ui.md_table_rows)
 	ui.md_table_status_shown = false
+	for line in ui.md_math_lines {
+		delete(line, context.allocator)
+	}
+	clear(&ui.md_math_lines)
+	ui.md_in_math = false
+	ui.md_math_delim = ""
+	ui.md_math_status_shown = false
+	if len(ui.md_math_indent) > 0 {
+		delete(ui.md_math_indent, context.allocator)
+		ui.md_math_indent = ""
+	}
 	ui.md_in_code = false
 	ui.thinking_col = 0
 	if len(ui.md_code_lang) > 0 {

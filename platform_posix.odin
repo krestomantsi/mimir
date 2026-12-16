@@ -5,6 +5,7 @@ import "base:intrinsics"
 import "core:c"
 import "core:os"
 import "core:sys/posix"
+import "core:time"
 
 when ODIN_OS == .Darwin {
 	foreign import libc_ioctl "system:System"
@@ -201,6 +202,107 @@ platform_shell_command :: proc(command: string, allocator := context.temp_alloca
 	return out, "/bin/sh"
 }
 
+platform_is_elevated :: proc() -> bool {
+	return posix.geteuid() == 0
+}
+
+platform_shell_sudo_command :: proc(
+	command: string,
+	use_stdin_pw: bool,
+	allocator := context.temp_allocator,
+) -> (argv: []string, shell_name: string) {
+	if use_stdin_pw {
+		out := make([]string, 8, allocator)
+		out[0] = "sudo"
+		out[1] = "-S"
+		out[2] = "-p"
+		out[3] = ""
+		out[4] = "--"
+		out[5] = "/bin/sh"
+		out[6] = "-c"
+		out[7] = command
+		return out, "sudo /bin/sh"
+	}
+	out := make([]string, 6, allocator)
+	out[0] = "sudo"
+	out[1] = "-n"
+	out[2] = "--"
+	out[3] = "/bin/sh"
+	out[4] = "-c"
+	out[5] = command
+	return out, "sudo /bin/sh"
+}
+
+platform_sudo_check_cached :: proc() -> bool {
+	if posix.geteuid() == 0 {
+		return true
+	}
+	devnull, nerr := os.open("/dev/null", {.Read, .Write})
+	if nerr != nil {
+		return false
+	}
+	defer os.close(devnull)
+	p, serr := os.process_start({
+		command = {"sudo", "-n", "true"},
+		stdin   = devnull,
+		stdout  = devnull,
+		stderr  = devnull,
+	})
+	if serr != nil {
+		return false
+	}
+	state, werr := os.process_wait(p, timeout = 5 * time.Second)
+	if werr != nil || !state.exited {
+		_ = os.process_kill(p)
+		_, _ = os.process_wait(p, timeout = 1 * time.Second)
+		return false
+	}
+	return state.exit_code == 0
+}
+
+platform_sudo_validate :: proc(password: []byte) -> bool {
+	if posix.geteuid() == 0 {
+		return true
+	}
+	in_r, in_w, perr := os.pipe()
+	if perr != nil {
+		return false
+	}
+	devnull, nerr := os.open("/dev/null", {.Read, .Write})
+	if nerr != nil {
+		os.close(in_r)
+		os.close(in_w)
+		return false
+	}
+	defer os.close(devnull)
+
+	p, serr := os.process_start({
+		command = {"sudo", "-S", "-p", "", "-v"},
+		stdin   = in_r,
+		stdout  = devnull,
+		stderr  = devnull,
+	})
+	os.close(in_r)
+	if serr != nil {
+		os.close(in_w)
+		return false
+	}
+	if len(password) > 0 {
+		_, _ = os.write(in_w, password)
+	}
+	nl := [1]byte{'\n'}
+	_, _ = os.write(in_w, nl[:])
+	os.close(in_w)
+
+	state, werr := os.process_wait(p, timeout = 15 * time.Second)
+	if werr != nil || !state.exited {
+		_ = os.process_kill(p)
+		_, _ = os.process_wait(p, timeout = 1 * time.Second)
+		return false
+	}
+	return state.exit_code == 0
+}
+
 // Start a shell process in its own process group so timeouts/cancels can terminate the whole tree.
 Platform_Shell_Process :: struct {
 	proc_handle: os.Process,
@@ -212,10 +314,12 @@ platform_shell_start :: proc(
 	stdout_w: ^os.File,
 	stderr_w: ^os.File,
 	working_dir := "",
+	stdin_r: ^os.File = nil,
 ) -> (sp: Platform_Shell_Process, err: os.Error) {
 	p, serr := os.process_start({
 		command     = argv,
 		working_dir = working_dir,
+		stdin       = stdin_r,
 		stdout      = stdout_w,
 		stderr      = stderr_w,
 	})

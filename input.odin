@@ -30,6 +30,7 @@ SLASH_COMMANDS :: [?]Slash_Command_Spec{
 	{"/think", "/think off|low|medium|high", true},
 	{"/theme", "/theme [name]", true},
 	{"/models", "/models", false},
+	{"/sudo", "/sudo [ask|off|nopasswd]", true},
 	{"/settings", "/settings", false},
 	{"/save-settings", "/save-settings", false},
 	{"/system-prompt", "/system-prompt", false},
@@ -311,6 +312,12 @@ collect_completions :: proc(
 		}
 	case .Compact:
 		for opt in ([?]string{"on", "off"}) {
+			if strings.has_prefix(opt, prefix) {
+				append(&matches, opt)
+			}
+		}
+	case .Sudo:
+		for opt in ([?]string{"ask", "off", "nopasswd"}) {
 			if strings.has_prefix(opt, prefix) {
 				append(&matches, opt)
 			}
@@ -773,6 +780,119 @@ read_secret_line :: proc(prompt: string, allocator := context.temp_allocator) ->
 		}
 	}
 	return strings.clone(strings.trim_space(string(buf[:])), allocator), true
+}
+
+// Reads a yes/no confirmation from stdin (defaults to No on Enter, Esc, Ctrl-C, or EOF).
+prompt_yes_no :: proc(prompt: string) -> bool {
+	fmt.print(prompt)
+	_ = os.flush(os.stdout)
+	if os.is_tty(os.stdin) {
+		orig_term, raw_ok := platform_raw_begin(keep_isig = false, nonblocking = false)
+		if raw_ok {
+			defer platform_raw_end(&orig_term)
+			for {
+				b, rok := read_stdin_byte()
+				if !rok {
+					fmt.println()
+					return false
+				}
+				switch b {
+				case 'y', 'Y':
+					fmt.println("y")
+					return true
+				case 'n', 'N', '\r', '\n':
+					fmt.println("n")
+					return false
+				case 3: // Ctrl-C
+					fmt.println("^C")
+					return false
+				case 4, 27: // Ctrl-D / Esc
+					fmt.println()
+					return false
+				}
+			}
+		}
+	}
+	buf: [16]byte
+	n := 0
+	tmp: [1]byte
+	for {
+		r, err := os.read(os.stdin, tmp[:])
+		if r <= 0 || err != nil || tmp[0] == '\n' {
+			break
+		}
+		if tmp[0] != '\r' && n < len(buf) {
+			buf[n] = tmp[0]
+			n += 1
+		}
+	}
+	ans := strings.to_lower(strings.trim_space(string(buf[:n])), context.temp_allocator)
+	return ans == "y" || ans == "yes"
+}
+
+// Reads a password into a caller-supplied buffer without echoing characters or trimming spaces.
+// Caller is responsible for zeroing out_buf after use.
+read_password_into :: proc(prompt: string, out_buf: []byte) -> (n: int, ok: bool) {
+	if !os.is_tty(os.stdin) {
+		return 0, false
+	}
+	fmt.print(prompt)
+	_ = os.flush(os.stdout)
+	orig_term, raw_ok := platform_raw_begin(keep_isig = false, nonblocking = false)
+	if !raw_ok {
+		return 0, false
+	}
+	defer platform_raw_end(&orig_term)
+
+	for {
+		b, rok := read_stdin_byte()
+		if !rok {
+			fmt.println()
+			return 0, false
+		}
+		switch b {
+		case '\r', '\n':
+			fmt.println()
+			return n, true
+		case 3: // Ctrl-C
+			fmt.println("^C")
+			return 0, false
+		case 4: // Ctrl-D
+			if n == 0 {
+				fmt.println()
+				return 0, false
+			}
+		case 127, 8: // Backspace
+			if n > 0 {
+				n -= 1
+				out_buf[n] = 0
+			}
+		case 21: // Ctrl-U
+			for n > 0 {
+				n -= 1
+				out_buf[n] = 0
+			}
+		case 27: // Esc cancels on standalone Esc, or consume CSI sequence
+			b1, ok1 := read_nonblock_byte(15)
+			if !ok1 {
+				fmt.println()
+				return 0, false
+			}
+			if b1 == '[' {
+				for {
+					bn, okn := read_stdin_byte()
+					if !okn || (bn >= 0x40 && bn <= 0x7E) {
+						break
+					}
+				}
+			}
+		case:
+			if b >= 0x20 && n < len(out_buf) {
+				out_buf[n] = b
+				n += 1
+			}
+		}
+	}
 }
 
 // Reads a CSI parameter + final byte after "\x1b[" has already been consumed.

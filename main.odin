@@ -298,6 +298,7 @@ Slash_Command :: enum {
 	Think,
 	Theme,
 	Models,
+	Sudo,
 	Settings,
 	Save_Settings,
 	System_Prompt,
@@ -333,6 +334,7 @@ App :: struct {
 	timeout_secs:       c.long,
 	idle_timeout_secs:  c.long,
 	compaction:         Compaction_Config,
+	sudo_mode:          Sudo_Mode,
 
 	// Cached catalogue & runtime resources
 	models:         []Copilot_Model,
@@ -388,6 +390,7 @@ app_init :: proc(app: ^App) {
 	app.timeout_secs = DEFAULT_TIMEOUT_SECS
 	app.idle_timeout_secs = DEFAULT_STREAM_IDLE_TIMEOUT_SECS
 	app.compaction = compaction_default_config()
+	app.sudo_mode = .Ask
 	app.tools = default_tools()
 	settings_load(app)
 	app.curl = curl.easy_init()
@@ -929,6 +932,8 @@ parse_slash_command :: proc(s: string) -> Slash_Command {
 		return .Theme
 	case "/models":
 		return .Models
+	case "/sudo":
+		return .Sudo
 	case "/settings":
 		return .Settings
 	case "/save-settings":
@@ -1005,6 +1010,7 @@ Interactive commands (Tab to autocomplete):
                                           Run multiple sub-agents concurrently
   /compact [instructions]                 Compact conversation history into a summary checkpoint
   /queue [clear]                          Show or clear queued steering/follow-up messages
+  /sudo [ask|off|nopasswd]                Configure bash tool sudo mode (POSIX)
   /settings                               Show active settings
   /save-settings                          Save current settings to settings.json
   /system-prompt                          Print the effective system prompt to stdout
@@ -1023,6 +1029,7 @@ Flags:
   -s, --system <prompt>                   Override system prompt
   -r, --resume [id|#|last]                Restore a saved session on startup (alias: --restore)
   --tools / --no-tools                    Enable or disable coding tools
+  --sudo ask|off|nopasswd                 Configure bash tool sudo mode (default: ask)
   --max-turns <n>                         Max tool-loop turns per prompt (0 = unbounded, default: 0)
   --timeout <secs>                        First-event request timeout in seconds (default: 180)
   --idle-timeout <secs>                   Stream idle timeout in seconds (0 = disabled, default: 300)
@@ -1421,6 +1428,7 @@ print_settings :: proc(app: ^App) {
 			fmt.printf("idle_timeout:   %ds\n", app.idle_timeout_secs)
 		}
 		fmt.printf("tools_enabled:  %v\n", len(app.tools) > 0)
+		fmt.printf("sudo_mode:      %s\n", sudo_mode_name(app.sudo_mode))
 		fmt.printf(
 			"auto_compact:   %v (reserve=%d, keep_recent=%d)\n",
 			app.compaction.enabled,
@@ -1467,6 +1475,8 @@ print_settings :: proc(app: ^App) {
 	}
 	tools_on := len(app.tools) > 0
 	kv("tools_enabled", "true" if tools_on else "false", ANSI_GREEN if tools_on else ANSI_MUTED)
+	sudo_col := ANSI_MUTED if app.sudo_mode == .Off else ANSI_YELLOW
+	kv("sudo_mode", sudo_mode_name(app.sudo_mode), sudo_col)
 	compact_col := ANSI_GREEN if app.compaction.enabled else ANSI_MUTED
 	kv(
 		"auto_compact",
@@ -1573,6 +1583,14 @@ parse_agent_flags :: proc(app: ^App, args: []string) -> (flags: Agent_Flags, ok:
 			app.tools = default_tools()
 		case a == "--no-tools":
 			app.tools = nil
+		case a == "--sudo" && i + 1 < len(args):
+			v := args[i + 1]; i += 1
+			if sm, sok := parse_sudo_mode(v); sok {
+				app.sudo_mode = sm
+			} else {
+				ui_error(app, fmt.tprintf("invalid --sudo %q (ask|off|nopasswd)", v))
+				return {}, false
+			}
 		case a == "--auto-compact":
 			app.compaction.enabled = true
 		case a == "--no-auto-compact":
@@ -1705,6 +1723,17 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 		} else {
 			app.models = models
 			print_models_table(models, false, auth_provider(app.auth), active_model = app.model, is_tty = app.ui.is_tty)
+		}
+	case .Sudo:
+		if len(fields) > 1 {
+			if sm, sok := parse_sudo_mode(fields[1]); sok {
+				app.sudo_mode = sm
+				ui_info(app, "sudo mode set to %s (use /save-settings to persist)", sudo_mode_name(app.sudo_mode))
+			} else {
+				ui_error(app, fmt.tprintf("invalid sudo mode %q (ask|off|nopasswd)", fields[1]))
+			}
+		} else {
+			ui_info(app, "sudo mode: %s (options: ask, off, nopasswd)", sudo_mode_name(app.sudo_mode))
 		}
 	case .Settings:
 		print_settings(app)

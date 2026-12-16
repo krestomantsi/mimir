@@ -1875,10 +1875,11 @@ ui_format_tool_summary :: proc(name: string, args_json: string, allocator := con
 				}
 			case "bash":
 				if cmd, ok := json_obj_str(obj, "command"); ok {
+					prefix := "[sudo] " if json_obj_bool(obj, "sudo") else ""
 					if cwd, has_cwd := json_obj_str(obj, "cwd"); has_cwd {
-						summary = fmt.tprintf("%s  (in %s)", cmd, cwd)
+						summary = fmt.tprintf("%s%s  (in %s)", prefix, cmd, cwd)
 					} else {
-						summary = cmd
+						summary = fmt.tprintf("%s%s", prefix, cmd)
 					}
 				}
 			case "subagent":
@@ -2976,6 +2977,7 @@ ui_help_print :: proc(app: ^App) {
 			title = "Appearance & Config",
 			items = {
 				{"/theme [name]", "List or switch color theme"},
+				{"/sudo [ask|off|nopasswd]", "Configure bash sudo mode"},
 				{"/settings", "Show active configuration"},
 				{"/save-settings", "Persist current settings"},
 				{"/system-prompt", "Print effective system prompt"},

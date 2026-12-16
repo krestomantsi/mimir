@@ -454,6 +454,53 @@ platform_shell_command :: proc(command: string, allocator := context.temp_alloca
 }
 
 foreign import win_job_kernel32 "system:kernel32.lib"
+foreign import win_advapi32 "system:advapi32.lib"
+
+@(private = "file")
+Win_Token_Elevation :: struct {
+	token_is_elevated: win.DWORD,
+}
+
+@(private = "file")
+@(default_calling_convention = "system")
+foreign win_advapi32 {
+	OpenProcessToken :: proc(ProcessHandle: win.HANDLE, DesiredAccess: win.DWORD, TokenHandle: ^win.HANDLE) -> win.BOOL ---
+	GetTokenInformation :: proc(TokenHandle: win.HANDLE, TokenInformationClass: win.DWORD, TokenInformation: rawptr, TokenInformationLength: win.DWORD, ReturnLength: ^win.DWORD) -> win.BOOL ---
+}
+
+platform_is_elevated :: proc() -> bool {
+	TOKEN_QUERY :: win.DWORD(0x0008)
+	TOKEN_INFORMATION_CLASS_ELEVATION :: win.DWORD(20)
+	token: win.HANDLE
+	if !OpenProcessToken(win.GetCurrentProcess(), TOKEN_QUERY, &token) {
+		return false
+	}
+	defer win.CloseHandle(token)
+	elev: Win_Token_Elevation
+	ret_len: win.DWORD
+	if !GetTokenInformation(token, TOKEN_INFORMATION_CLASS_ELEVATION, &elev, size_of(elev), &ret_len) {
+		return false
+	}
+	return elev.token_is_elevated != 0
+}
+
+platform_shell_sudo_command :: proc(
+	command: string,
+	use_stdin_pw: bool,
+	allocator := context.temp_allocator,
+) -> (argv: []string, shell_name: string) {
+	_ = use_stdin_pw
+	return platform_shell_command(command, allocator)
+}
+
+platform_sudo_check_cached :: proc() -> bool {
+	return platform_is_elevated()
+}
+
+platform_sudo_validate :: proc(password: []byte) -> bool {
+	_ = password
+	return false
+}
 
 @(private = "file")
 @(default_calling_convention = "system")
@@ -473,10 +520,12 @@ platform_shell_start :: proc(
 	stdout_w: ^os.File,
 	stderr_w: ^os.File,
 	working_dir := "",
+	stdin_r: ^os.File = nil,
 ) -> (sp: Platform_Shell_Process, err: os.Error) {
 	p, serr := os.process_start({
 		command     = argv,
 		working_dir = working_dir,
+		stdin       = stdin_r,
 		stdout      = stdout_w,
 		stderr      = stderr_w,
 	})

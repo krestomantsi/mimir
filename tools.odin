@@ -1,5 +1,6 @@
 package mimir
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
@@ -91,8 +92,8 @@ default_tools :: proc() -> []Tool {
 		},
 		{
 			name        = "bash",
-			description = "Execute a shell command using the OS shell (/bin/sh on POSIX, pwsh/powershell/cmd on Windows) and return stdout/stderr. Optional cwd (working directory) and timeout in seconds (default 120, max 600).",
-			schema_json = `{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"}},"required":["command"]}`,
+			description = "Execute a shell command using the OS shell (/bin/sh on POSIX, pwsh/powershell/cmd on Windows) and return stdout/stderr. Optional cwd (working directory), timeout in seconds (default 120, max 600), and sudo (boolean, POSIX only: run elevated via sudo with user confirmation instead of typing 'sudo' in command).",
+			schema_json = `{"type":"object","properties":{"command":{"type":"string"},"cwd":{"type":"string"},"timeout":{"type":"integer"},"sudo":{"type":"boolean"}},"required":["command"]}`,
 			exec        = tool_bash,
 		},
 		{
@@ -1931,6 +1932,63 @@ drain_pipe_available :: proc(r: ^os.File, dst: ^[dynamic]byte, buf: []byte, done
 	return did_read
 }
 
+command_has_leading_sudo :: proc(cmd: string) -> bool {
+	t := strings.trim_space(cmd)
+	return t == "sudo" || strings.has_prefix(t, "sudo ") || strings.has_prefix(t, "sudo\t")
+}
+
+@(private = "file")
+tool_bash_approve_sudo :: proc(
+	app: ^App,
+	command: string,
+	work_dir: string,
+	fallback_pw_buf: []byte,
+) -> (approved: bool, fallback_pw_len: int, err_msg: string) {
+	was_capturing := app.task_capture.active
+	if was_capturing {
+		task_input_end(&app.task_capture)
+	}
+	defer if was_capturing {
+		task_input_start(app)
+	}
+
+	fmt.printf("%s%s[sudo]%s Run command as root?\n", ANSI_BOLD, ANSI_YELLOW, ANSI_RESET)
+	fmt.printf("  %scmd:%s %s\n", ANSI_MUTED, ANSI_RESET, command)
+	if len(work_dir) > 0 {
+		fmt.printf("  %scwd:%s %s\n", ANSI_MUTED, ANSI_RESET, work_dir)
+	}
+	if !prompt_yes_no("Approve? [y/N]: ") {
+		return false, 0, "sudo command denied by user"
+	}
+
+	if platform_sudo_check_cached() {
+		return true, 0, ""
+	}
+
+	for attempt in 0 ..< 3 {
+		pw_buf: [256]byte
+		defer intrinsics.mem_zero_volatile(&pw_buf[0], len(pw_buf))
+
+		n, ok := read_password_into("[sudo] password: ", pw_buf[:])
+		if !ok {
+			return false, 0, "sudo authentication cancelled"
+		}
+		if platform_sudo_validate(pw_buf[:n]) {
+			if platform_sudo_check_cached() {
+				return true, 0, ""
+			}
+			// Fallback when sudoers has timestamp_timeout=0 (no credential caching).
+			copy_n := min(n, len(fallback_pw_buf))
+			copy(fallback_pw_buf[:copy_n], pw_buf[:copy_n])
+			return true, copy_n, ""
+		}
+		if attempt < 2 {
+			fmt.println("Sorry, try again.")
+		}
+	}
+	return false, 0, "sudo authentication failed (3 incorrect password attempts)"
+}
+
 @(private = "file")
 tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, bool) {
 	args: struct {
@@ -1938,12 +1996,21 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 		cwd:          string `json:"cwd"`,
 		timeout:      int    `json:"timeout"`,
 		timeout_secs: int    `json:"timeout_secs"`,
+		sudo:         bool   `json:"sudo"`,
 	}
 	if err := json.unmarshal_string(args_json, &args, allocator = context.temp_allocator); err != nil {
 		return fmt.aprintf("invalid bash arguments: %v", err, allocator = allocator), true
 	}
 	if len(strings.trim_space(args.command)) == 0 {
 		return strings.clone("bash requires a non-empty command", allocator), true
+	}
+	when ODIN_OS != .Windows {
+		if !args.sudo && !platform_is_elevated() && command_has_leading_sudo(args.command) {
+			return strings.clone(
+				"Do not invoke 'sudo' directly inside the bash command (it can hang waiting for a password). Pass sudo=true and omit the leading 'sudo ' prefix.",
+				allocator,
+			), true
+		}
 	}
 	req_timeout := args.timeout if args.timeout > 0 else args.timeout_secs
 	timeout_secs := req_timeout if req_timeout > 0 else DEFAULT_BASH_TIMEOUT_SECS
@@ -1960,7 +2027,59 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 		work_dir = g_tool_active_app.cwd
 	}
 
-	argv, _ := platform_shell_command(args.command, context.temp_allocator)
+	argv: []string
+	fallback_pw_buf: [256]byte
+	fallback_pw_len := 0
+	defer intrinsics.mem_zero_volatile(&fallback_pw_buf[0], len(fallback_pw_buf))
+
+	if args.sudo {
+		sudo_mode := g_tool_active_app.sudo_mode if g_tool_active_app != nil else Sudo_Mode.Off
+		if sudo_mode == .Off {
+			return strings.clone("sudo is disabled (sudo_mode=off). Use /sudo ask or /sudo nopasswd to enable.", allocator), true
+		}
+		if platform_is_elevated() {
+			argv, _ = platform_shell_command(args.command, context.temp_allocator)
+		} else {
+			when ODIN_OS == .Windows {
+				return strings.clone(
+					"sudo=true requires Administrator privileges on Windows. Please run mimir from an elevated (Administrator) terminal.",
+					allocator,
+				), true
+			} else {
+				if sudo_mode == .NoPasswd {
+					argv, _ = platform_shell_sudo_command(args.command, false, context.temp_allocator)
+				} else {
+					is_root := g_tool_active_app != nil && g_tool_active_app.parent_app == nil
+					if !is_root {
+						return strings.clone(
+							"sudo is not allowed from sub-agents in sudo_mode=ask. Ask the root agent to run the privileged command, or switch to /sudo nopasswd.",
+							allocator,
+						), true
+					}
+					if !g_tool_active_app.ui.is_tty || !platform_is_stdin_tty() {
+						return strings.clone(
+							"sudo requires an interactive TTY for confirmation (sudo_mode=ask). Use --sudo nopasswd for non-interactive runs with NOPASSWD sudoers.",
+							allocator,
+						), true
+					}
+					approved, pw_len, err_msg := tool_bash_approve_sudo(
+						g_tool_active_app,
+						args.command,
+						work_dir,
+						fallback_pw_buf[:],
+					)
+					if !approved {
+						return strings.clone(err_msg, allocator), true
+					}
+					fallback_pw_len = pw_len
+					argv, _ = platform_shell_sudo_command(args.command, fallback_pw_len > 0, context.temp_allocator)
+				}
+			}
+		}
+	} else {
+		argv, _ = platform_shell_command(args.command, context.temp_allocator)
+	}
+
 	stdout_r, stdout_w, perr1 := os.pipe()
 	if perr1 != nil {
 		return fmt.aprintf("failed to create stdout pipe: %v", perr1, allocator = allocator), true
@@ -1974,12 +2093,37 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 	}
 	defer os.close(stderr_r)
 
+	stdin_r: ^os.File = nil
+	stdin_w: ^os.File = nil
+	if fallback_pw_len > 0 {
+		var_r, var_w, perr3 := os.pipe()
+		if perr3 != nil {
+			os.close(stdout_w)
+			os.close(stderr_w)
+			return fmt.aprintf("failed to create stdin pipe: %v", perr3, allocator = allocator), true
+		}
+		stdin_r = var_r
+		stdin_w = var_w
+	}
+
 	sp: Platform_Shell_Process
 	start_err: os.Error
 	{
 		defer os.close(stdout_w)
 		defer os.close(stderr_w)
-		sp, start_err = platform_shell_start(argv, stdout_w, stderr_w, work_dir)
+		defer if stdin_r != nil {
+			os.close(stdin_r)
+		}
+		sp, start_err = platform_shell_start(argv, stdout_w, stderr_w, work_dir, stdin_r)
+	}
+	if stdin_w != nil {
+		if start_err == nil {
+			_, _ = os.write(stdin_w, fallback_pw_buf[:fallback_pw_len])
+			nl := [1]byte{'\n'}
+			_, _ = os.write(stdin_w, nl[:])
+		}
+		intrinsics.mem_zero_volatile(&fallback_pw_buf[0], len(fallback_pw_buf))
+		os.close(stdin_w)
 	}
 	if start_err != nil {
 		return fmt.aprintf("failed to execute command: %v", start_err, allocator = allocator), true

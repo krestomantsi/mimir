@@ -7,6 +7,33 @@ import "core:os"
 import "core:path/filepath"
 import "core:strings"
 
+Sudo_Mode :: enum {
+	Ask,
+	Off,
+	NoPasswd,
+}
+
+sudo_mode_name :: proc(mode: Sudo_Mode) -> string {
+	switch mode {
+	case .Ask:      return "ask"
+	case .Off:      return "off"
+	case .NoPasswd: return "nopasswd"
+	}
+	return "ask"
+}
+
+parse_sudo_mode :: proc(s: string) -> (mode: Sudo_Mode, ok: bool) {
+	switch strings.to_lower(strings.trim_space(s), context.temp_allocator) {
+	case "ask", "prompt", "confirm":
+		return .Ask, true
+	case "off", "disabled", "none", "false":
+		return .Off, true
+	case "nopasswd", "no-passwd", "non-interactive":
+		return .NoPasswd, true
+	}
+	return .Ask, false
+}
+
 Settings :: struct {
 	provider:                  string `json:"provider,omitempty"`,
 	model:                     string `json:"model"`,
@@ -21,6 +48,7 @@ Settings :: struct {
 	compaction_disabled:       bool   `json:"compaction_disabled,omitempty"`,
 	compaction_reserve_tokens: i64    `json:"compaction_reserve_tokens,omitempty"`,
 	compaction_keep_recent:    i64    `json:"compaction_keep_recent_tokens,omitempty"`,
+	sudo_mode:                 string `json:"sudo_mode,omitempty"`,
 }
 
 settings_file_path :: proc(allocator := context.allocator) -> (path: string, ok: bool) {
@@ -116,6 +144,11 @@ settings_apply_file :: proc(app: ^App, path: string, is_override := false) -> bo
 	if settings.compaction_keep_recent > 0 {
 		app.compaction.keep_recent_tokens = settings.compaction_keep_recent
 	}
+	if len(settings.sudo_mode) > 0 {
+		if sm, sok := parse_sudo_mode(settings.sudo_mode); sok {
+			app.sudo_mode = sm
+		}
+	}
 	return true
 }
 
@@ -157,6 +190,7 @@ settings_save :: proc(app: ^App) -> (path: string, err_msg: string) {
 		compaction_disabled       = !app.compaction.enabled,
 		compaction_reserve_tokens = app.compaction.reserve_tokens,
 		compaction_keep_recent    = app.compaction.keep_recent_tokens,
+		sudo_mode                 = sudo_mode_name(app.sudo_mode),
 	}
 	data, merr := json.marshal(settings, {pretty = true}, context.temp_allocator)
 	if merr != nil {

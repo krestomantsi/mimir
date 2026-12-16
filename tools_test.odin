@@ -2332,3 +2332,78 @@ test_session_repair_tool_turns :: proc(t: ^testing.T) {
 	// Calling again should be a no-op.
 	testing.expect_value(t, session_repair_tool_turns(&app), 0)
 }
+
+@(test)
+test_sudo_mode_parsing_and_detection :: proc(t: ^testing.T) {
+	m, ok := parse_sudo_mode("ask")
+	testing.expect(t, ok && m == .Ask)
+	m, ok = parse_sudo_mode("OFF")
+	testing.expect(t, ok && m == .Off)
+	m, ok = parse_sudo_mode("nopasswd")
+	testing.expect(t, ok && m == .NoPasswd)
+	m, ok = parse_sudo_mode("no-passwd")
+	testing.expect(t, ok && m == .NoPasswd)
+	_, ok = parse_sudo_mode("bogus")
+	testing.expect(t, !ok)
+
+	testing.expect_value(t, sudo_mode_name(.Ask), "ask")
+	testing.expect_value(t, sudo_mode_name(.Off), "off")
+	testing.expect_value(t, sudo_mode_name(.NoPasswd), "nopasswd")
+
+	testing.expect(t, command_has_leading_sudo("sudo ls"))
+	testing.expect(t, command_has_leading_sudo("  sudo\tapt update"))
+	testing.expect(t, command_has_leading_sudo("sudo"))
+	testing.expect(t, !command_has_leading_sudo("echo sudo"))
+	testing.expect(t, !command_has_leading_sudo("sudoedit /etc/hosts"))
+}
+
+@(test)
+test_bash_sudo_guardrails :: proc(t: ^testing.T) {
+	tools := default_tools()
+	Bash_Sudo_Args :: struct {
+		command: string `json:"command"`,
+		sudo:    bool   `json:"sudo,omitempty"`,
+	}
+
+	// Without an active App (defaults to sudo_mode=off), sudo=true must be rejected.
+	out, is_err := dispatch_tool(
+		tools,
+		Tool_Call{name = "bash", arguments = to_json(Bash_Sudo_Args{command = "echo hi", sudo = true})},
+		context.temp_allocator,
+	)
+	testing.expect(t, is_err, "expected sudo=true to fail when sudo_mode=off")
+	testing.expect(t, strings.contains(out, "sudo is disabled"), out)
+
+	// With an App having sudo_mode=Off, sudo=true must be rejected.
+	app: App
+	app.sudo_mode = .Off
+	out, is_err = dispatch_tool(
+		tools,
+		Tool_Call{name = "bash", arguments = to_json(Bash_Sudo_Args{command = "echo hi", sudo = true})},
+		context.temp_allocator,
+		&app,
+	)
+	testing.expect(t, is_err, "expected sudo=true to fail when app.sudo_mode == .Off")
+	testing.expect(t, strings.contains(out, "sudo is disabled"), out)
+
+	// With sudo_mode=Ask and non-TTY App (and not already elevated), sudo=true must fail cleanly without hanging.
+	if !platform_is_elevated() {
+		app.sudo_mode = .Ask
+		app.ui.is_tty = false
+		out, is_err = dispatch_tool(
+			tools,
+			Tool_Call{name = "bash", arguments = to_json(Bash_Sudo_Args{command = "echo hi", sudo = true})},
+			context.temp_allocator,
+			&app,
+		)
+		testing.expect(t, is_err, "expected sudo=true to fail without interactive TTY / elevation")
+		when ODIN_OS == .Windows {
+			testing.expect(t, strings.contains(out, "Administrator"), out)
+		} else {
+			testing.expect(t, strings.contains(out, "interactive TTY"), out)
+		}
+	}
+
+	// Slash command parsing for /sudo.
+	testing.expect_value(t, parse_slash_command("/sudo"), Slash_Command.Sudo)
+}

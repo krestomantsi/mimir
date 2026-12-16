@@ -21,6 +21,7 @@ Math_Node_Kind :: enum {
 	Matrix,
 	Style,
 	Space,
+	Under_Over,
 }
 
 Math_Style_Kind :: enum {
@@ -284,14 +285,18 @@ math_lookup_symbol :: proc(cmd: string) -> (sym: string, is_op: bool, found: boo
 	// Delimiters as standalone symbols
 	case "langle": return "⟨", false, true
 	case "rangle": return "⟩", false, true
+	case "llangle": return "⟪", false, true
+	case "rrangle": return "⟫", false, true
+	case "llbracket", "lBrack": return "⟦", false, true
+	case "rrbracket", "rBrack": return "⟧", false, true
 	case "lfloor": return "⌊", false, true
 	case "rfloor": return "⌋", false, true
 	case "lceil":  return "⌈", false, true
 	case "rceil":  return "⌉", false, true
 	case "lbrace", "{": return "{", false, true
 	case "rbrace", "}": return "}", false, true
-	case "lvert", "rvert": return "|", false, true
-	case "lVert", "rVert", "|": return "‖", false, true
+	case "lvert", "rvert", "vert": return "|", false, true
+	case "lVert", "rVert", "Vert", "|": return "‖", false, true
 	case "backslash": return "\\", false, true
 	case "%", "$", "&", "#", "_": return cmd, false, true
 	}
@@ -352,10 +357,14 @@ math_read_delim_token :: proc(p: ^Math_Parser) -> string {
 		switch cmd {
 		case "{", "lbrace": return "{"
 		case "}", "rbrace": return "}"
-		case "|", "lVert", "rVert": return "‖"
-		case "lvert", "rvert": return "|"
+		case "|", "lVert", "rVert", "Vert": return "‖"
+		case "lvert", "rvert", "vert": return "|"
 		case "langle": return "⟨"
 		case "rangle": return "⟩"
+		case "llangle": return "⟪"
+		case "rrangle": return "⟫"
+		case "llbracket", "lBrack": return "⟦"
+		case "rrbracket", "rBrack": return "⟧"
 		case "lfloor": return "⌊"
 		case "rfloor": return "⌋"
 		case "lceil":  return "⌈"
@@ -639,9 +648,32 @@ math_parse_atom :: proc(p: ^Math_Parser) -> ^Math_Node {
 			n.a = math_parse_arg(p)
 			p.depth -= 1
 			return n
+		case "underbrace", "overbrace":
+			n := math_new_node(p, .Under_Over)
+			n.text = cmd
+			p.depth += 1
+			n.a = math_parse_arg(p)
+			p.depth -= 1
+			return n
+		case "underset":
+			n := math_new_node(p, .Under_Over)
+			n.text = cmd
+			p.depth += 1
+			n.c = math_parse_arg(p)
+			n.a = math_parse_arg(p)
+			p.depth -= 1
+			return n
+		case "overset", "stackrel":
+			n := math_new_node(p, .Under_Over)
+			n.text = cmd
+			p.depth += 1
+			n.b = math_parse_arg(p)
+			n.a = math_parse_arg(p)
+			p.depth -= 1
+			return n
 		case "text", "textrm", "mbox", "hbox":
 			raw := math_parse_group_text(p)
-			return math_new_text(p, raw, .Text)
+			return math_new_text(p, math_unescape_text(raw, p.alloc), .Text)
 		case "mathrm", "operatorname", "mathsf", "mathtt", "textit", "mathit", "mathfrak":
 			n := math_new_node(p, .Style)
 			n.style_kind = .Roman
@@ -787,7 +819,7 @@ math_parse_seq :: proc(
 
 			if len(items) > 0 {
 				prev := items[len(items) - 1]
-				if prev.kind == .Big_Op {
+				if prev.kind == .Big_Op || prev.kind == .Under_Over {
 					if is_sup {
 						prev.b = script_arg
 					} else {
@@ -1306,6 +1338,9 @@ math_render_node_inline :: proc(node: ^Math_Node, b: ^strings.Builder, allocator
 			sub := strings.trim_space(strings.to_string(sb))
 			if mapped, ok := math_try_script_string(sub, false, allocator); ok {
 				strings.write_string(b, mapped)
+			} else if utf8.rune_count_in_string(sub) == 1 {
+				strings.write_byte(b, '_')
+				strings.write_string(b, sub)
 			} else {
 				strings.write_string(b, "_(")
 				strings.write_string(b, sub)
@@ -1318,6 +1353,9 @@ math_render_node_inline :: proc(node: ^Math_Node, b: ^strings.Builder, allocator
 			sup := strings.trim_space(strings.to_string(sb))
 			if mapped, ok := math_try_script_string(sup, true, allocator); ok {
 				strings.write_string(b, mapped)
+			} else if utf8.rune_count_in_string(sup) == 1 {
+				strings.write_byte(b, '^')
+				strings.write_string(b, sup)
 			} else {
 				strings.write_string(b, "^(")
 				strings.write_string(b, sup)
@@ -1363,6 +1401,62 @@ math_render_node_inline :: proc(node: ^Math_Node, b: ^strings.Builder, allocator
 			}
 		}
 		strings.write_string(b, rd)
+	case .Under_Over:
+		math_render_node_inline(node.a, b, allocator)
+		if node.text == "underbrace" && node.c != nil {
+			sb := strings.builder_make(allocator)
+			math_render_node_inline(node.c, &sb, allocator)
+			sub := strings.trim_space(strings.to_string(sb))
+			if len(sub) > 0 {
+				strings.write_string(b, " [")
+				strings.write_string(b, sub)
+				strings.write_byte(b, ']')
+			}
+		} else if node.text == "overbrace" && node.b != nil {
+			sb := strings.builder_make(allocator)
+			math_render_node_inline(node.b, &sb, allocator)
+			sup := strings.trim_space(strings.to_string(sb))
+			if len(sup) > 0 {
+				strings.write_string(b, " [")
+				strings.write_string(b, sup)
+				strings.write_byte(b, ']')
+			}
+		} else {
+			if node.c != nil {
+				sb := strings.builder_make(allocator)
+				math_render_node_inline(node.c, &sb, allocator)
+				sub := strings.trim_space(strings.to_string(sb))
+				if len(sub) > 0 {
+					if mapped, ok := math_try_script_string(sub, false, allocator); ok {
+						strings.write_string(b, mapped)
+					} else if utf8.rune_count_in_string(sub) == 1 {
+						strings.write_byte(b, '_')
+						strings.write_string(b, sub)
+					} else {
+						strings.write_string(b, "_(")
+						strings.write_string(b, sub)
+						strings.write_byte(b, ')')
+					}
+				}
+			}
+			if node.b != nil {
+				sb := strings.builder_make(allocator)
+				math_render_node_inline(node.b, &sb, allocator)
+				sup := strings.trim_space(strings.to_string(sb))
+				if len(sup) > 0 {
+					if mapped, ok := math_try_script_string(sup, true, allocator); ok {
+						strings.write_string(b, mapped)
+					} else if utf8.rune_count_in_string(sup) == 1 {
+						strings.write_byte(b, '^')
+						strings.write_string(b, sup)
+					} else {
+						strings.write_string(b, "^(")
+						strings.write_string(b, sup)
+						strings.write_byte(b, ')')
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -1589,13 +1683,37 @@ math_box_delim_col :: proc(delim: string, height: int, baseline: int, allocator 
 			lines[i] = "⎡" if i == 0 else "⎢"
 		case "⌉":
 			lines[i] = "⎤" if i == 0 else "⎥"
+		case "⟦":
+			if i == 0 {
+				lines[i] = "╔"
+			} else if i == h - 1 {
+				lines[i] = "╚"
+			} else {
+				lines[i] = "║"
+			}
+		case "⟧":
+			if i == 0 {
+				lines[i] = "╗"
+			} else if i == h - 1 {
+				lines[i] = "╝"
+			} else {
+				lines[i] = "║"
+			}
 		case:
-			lines[i] = delim if i == mid else " "
+			dw := max(visible_display_width(delim), 1)
+			lines[i] = delim if i == mid else math_spaces(dw, allocator)
+		}
+	}
+	max_w := 0
+	for line in lines {
+		w := visible_display_width(line)
+		if w > max_w {
+			max_w = w
 		}
 	}
 	return Math_Box{
 		lines    = lines,
-		width    = visible_display_width(lines[0]),
+		width    = max_w,
 		height   = h,
 		baseline = mid,
 	}
@@ -2003,8 +2121,108 @@ math_render_node_box :: proc(node: ^Math_Node, allocator := context.temp_allocat
 			append(&parts, math_box_delim_col(rd_s, inner.height, inner.baseline, allocator))
 		}
 		return math_box_hcat(parts[:], allocator)
+
+	case .Under_Over:
+		body_b := math_render_node_box(node.a, allocator)
+		over_b := math_render_node_box(node.b, allocator) if node.b != nil else math_box_empty(allocator)
+		under_b := math_render_node_box(node.c, allocator) if node.c != nil else math_box_empty(allocator)
+		has_over := node.b != nil && over_b.width > 0
+		has_under := node.c != nil && under_b.width > 0
+
+		col_w := max(body_b.width, 1)
+		if has_over && over_b.width > col_w {
+			col_w = over_b.width
+		}
+		if has_under && under_b.width > col_w {
+			col_w = under_b.width
+		}
+
+		rows := make([dynamic]string, 0, body_b.height + over_b.height + under_b.height + 2, allocator)
+		if has_over {
+			over_p := math_box_pad_h(over_b, col_w, .Center, allocator)
+			for line in over_p.lines {
+				append(&rows, line)
+			}
+		}
+		if node.text == "overbrace" {
+			brace := math_horizontal_brace(max(body_b.width, 1), true, allocator)
+			brace_p := math_box_pad_h(math_box_text(brace, allocator), col_w, .Center, allocator)
+			append(&rows, brace_p.lines[0])
+		}
+		baseline := len(rows) + body_b.baseline
+		body_p := math_box_pad_h(body_b, col_w, .Center, allocator)
+		for line in body_p.lines {
+			append(&rows, line)
+		}
+		if node.text == "underbrace" {
+			brace := math_horizontal_brace(max(body_b.width, 1), false, allocator)
+			brace_p := math_box_pad_h(math_box_text(brace, allocator), col_w, .Center, allocator)
+			append(&rows, brace_p.lines[0])
+		}
+		if has_under {
+			under_p := math_box_pad_h(under_b, col_w, .Center, allocator)
+			for line in under_p.lines {
+				append(&rows, line)
+			}
+		}
+		return Math_Box{
+			lines    = rows[:],
+			width    = col_w,
+			height   = len(rows),
+			baseline = baseline,
+		}
 	}
 	return math_box_empty(allocator)
+}
+
+@(private = "file")
+math_unescape_text :: proc(raw: string, allocator := context.temp_allocator) -> string {
+	if !strings.contains_rune(raw, '\\') {
+		return raw
+	}
+	b := strings.builder_make(allocator)
+	i := 0
+	for i < len(raw) {
+		if raw[i] == '\\' && i + 1 < len(raw) {
+			next := raw[i + 1]
+			switch next {
+			case '_', '%', '&', '#', '$', '{', '}', ' ', '~', '^', '\\':
+				strings.write_byte(&b, next)
+				i += 2
+				continue
+			}
+		}
+		strings.write_byte(&b, raw[i])
+		i += 1
+	}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+math_horizontal_brace :: proc(w: int, is_over: bool, allocator := context.temp_allocator) -> string {
+	if w <= 1 {
+		return "┴" if is_over else "┬"
+	}
+	if w == 2 {
+		return "╭╮" if is_over else "╰╯"
+	}
+	left_ch := "╭" if is_over else "╰"
+	mid_ch := "┴" if is_over else "┬"
+	right_ch := "╮" if is_over else "╯"
+	inner := w - 2
+	l_bars := (inner - 1) / 2
+	r_bars := inner - 1 - l_bars
+	b := strings.builder_make(allocator)
+	strings.write_string(&b, left_ch)
+	for _ in 0 ..< l_bars {
+		strings.write_string(&b, "─")
+	}
+	strings.write_string(&b, mid_ch)
+	for _ in 0 ..< r_bars {
+		strings.write_string(&b, "─")
+	}
+	strings.write_string(&b, right_ch)
+	return strings.to_string(b)
 }
 
 @(private = "file")

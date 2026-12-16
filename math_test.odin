@@ -146,3 +146,117 @@ test_render_markdown_block_replay :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(out, "╭") && strings.contains(out, "┴") && strings.contains(out, "╯"), out) // table borders
 	testing.expect(t, strings.contains(out, ANSI_PURPLE) && strings.contains(out, "proc"), out) // syntax highlighted code
 }
+
+@(test)
+test_math_nested_in_markdown_formatting :: proc(t: ^testing.T) {
+	in_code := false
+	code_lang := ""
+
+	// Math nested inside **bold** in ordered list items
+	l1 := ui_format_markdown_line(`1. **Sources vanish identically ($\sigma_W = 0$)**: continuous normal velocity.`, &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(l1, "σ_W = 0"), l1)
+	testing.expect(t, !strings.contains(l1, `\sigma`), l1)
+	testing.expect(t, !strings.contains(l1, "$"), l1)
+
+	l2 := ui_format_markdown_line(`2. **Doublets survive ($\mu_W = \Delta\phi_W$)**: stays **$O(1)$** bounded.`, &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(l2, "μ_W = Δϕ_W"), l2)
+	testing.expect(t, strings.contains(l2, "O(1)"), l2)
+	testing.expect(t, !strings.contains(l2, "$"), l2)
+
+	// Inline math and *italic* inside ATX headings
+	h3 := ui_format_markdown_line(`### 3. Why the Body $S_B$ Has *Both* Sources and Doublets`, &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(h3, "S_B"), h3)
+	testing.expect(t, strings.contains(h3, ANSI_ITALIC) && strings.contains(h3, "Both"), h3)
+	testing.expect(t, !strings.contains(h3, "$S_B$"), h3)
+	testing.expect(t, !strings.contains(h3, "*Both*"), h3)
+
+	// Italic wrapping math that itself contains '*' (e.g. $a^*$)
+	it := ui_format_markdown_line(`*adjoint $a^* = b$ note*`, &in_code, context.temp_allocator, &code_lang)
+	testing.expect(t, strings.contains(it, ANSI_ITALIC), it)
+	testing.expect(t, strings.contains(it, "a^* = b") || strings.contains(it, "a* = b"), it)
+	testing.expect(t, !strings.contains(it, "$"), it)
+
+	// Bold math inside markdown table cells (Morino BEM table regression)
+	rows := []string{
+		`| Choice of interior $\phi^-$ | Resulting singularities on $S_B$ |`,
+		`|:----------------------------|:---------------------------------|`,
+		`| **$\phi^- = \phi^+$ on $S_B$** | Sources only ($\mu_B = 0$) |`,
+		`| **$\frac{\partial\phi^-}{\partial n_B} = \frac{\partial\phi^+}{\partial n_B}$ on $S_B$** | Doublets only ($\sigma_B = 0$) |`,
+		`| **$\phi^- \equiv 0$ in $\Omega^-$ (Morino)** | Sources + Doublets ($\sigma_B = \partial\phi/\partial n_B$, $\mu_B = \phi$) |`,
+	}
+	tbl := ui_format_markdown_table(rows, max_width = 140, allocator = context.temp_allocator)
+	testing.expect(t, !strings.contains(tbl, "$"), tbl)
+	testing.expect(t, !strings.contains(tbl, `\phi`), tbl)
+	testing.expect(t, !strings.contains(tbl, `\frac`), tbl)
+	testing.expect(t, strings.contains(tbl, "ϕ⁻ = ϕ⁺"), tbl)
+	testing.expect(t, strings.contains(tbl, "ϕ⁻ ≡ 0"), tbl)
+	testing.expect(t, strings.contains(tbl, "Ω⁻"), tbl)
+	tlines := strings.split_lines(tbl, context.temp_allocator)
+	expected_w := visible_display_width(tlines[0])
+	for line in tlines {
+		testing.expect_value(t, visible_display_width(line), expected_w)
+	}
+}
+
+@(test)
+test_math_double_brackets_underbrace_and_text_escapes :: proc(t: ^testing.T) {
+	// Standalone \llbracket / \rrbracket and single-rune big-op subscript (\oint_C)
+	testing.expect_value(t, math_render_inline(`\llbracket \phi \rrbracket`), "⟦ϕ⟧")
+	testing.expect_value(t, math_render_inline(`\Gamma = \oint_C V \cdot dl = \Delta\phi_W`), "Γ = ∮_C V · dl = Δϕ_W")
+
+	// Display math with \left\llbracket ... \right\rrbracket must render tall brackets and keep box aligned
+	jump := ui_format_display_math(
+		`\left\llbracket \frac{\partial\phi}{\partial n_W} \right\rrbracket = \frac{\partial\phi^+}{\partial n_W} - \frac{\partial\phi^-}{\partial n_W} = 0.`,
+		max_width = 100,
+	)
+	testing.expect(t, !strings.contains(jump, "llbracket"), jump)
+	testing.expect(t, !strings.contains(jump, "rrbracket"), jump)
+	testing.expect(t, strings.contains(jump, "╔") && strings.contains(jump, "╗"), jump)
+	jlines := strings.split_lines(jump, context.temp_allocator)
+	jw := visible_display_width(jlines[0])
+	for line in jlines {
+		testing.expect_value(t, visible_display_width(line), jw)
+	}
+
+	// \underbrace in display math (Green's identity wake terms)
+	ub := ui_format_display_math(
+		`G \underbrace{\left(\frac{\partial\phi^+}{\partial n_W} - \frac{\partial\phi^-}{\partial n_W}\right)}_{\llbracket \partial\phi/\partial n_W \rrbracket} - \underbrace{(\phi^+ - \phi^-)}_{\Delta\phi_W = \llbracket \phi \rrbracket}`,
+		max_width = 160,
+	)
+	testing.expect(t, !strings.contains(ub, "underbrace"), ub)
+	testing.expect(t, !strings.contains(ub, "llbracket"), ub)
+	testing.expect(t, !strings.contains(ub, "rrbracket"), ub)
+	testing.expect(t, strings.contains(ub, "⟦"), ub)
+	testing.expect(t, strings.contains(ub, "⟧"), ub)
+	testing.expect(t, strings.contains(ub, "┬"), ub)
+	ub_lines := strings.split_lines(ub, context.temp_allocator)
+	ub_w := visible_display_width(ub_lines[0])
+	for line in ub_lines {
+		testing.expect_value(t, visible_display_width(line), ub_w)
+	}
+
+	// \overbrace, \overset, \underset in display math
+	ov := ui_format_display_math(`\overbrace{a + b}^{n} \overset{!}{=} \underset{x \to 0}{f(x)}`, max_width = 100)
+	testing.expect(t, !strings.contains(ov, "overbrace"), ov)
+	testing.expect(t, !strings.contains(ov, "overset"), ov)
+	testing.expect(t, !strings.contains(ov, "underset"), ov)
+	testing.expect(t, strings.contains(ov, "┴"), ov)
+	ov_lines := strings.split_lines(ov, context.temp_allocator)
+	ov_w := visible_display_width(ov_lines[0])
+	for line in ov_lines {
+		testing.expect_value(t, visible_display_width(line), ov_w)
+	}
+
+	// Escaped underscore inside \text{...}
+	tx := ui_format_display_math(`\sigma_B = \frac{\partial\phi}{\partial n_B} \quad \text{(known from @eq:neuman\_bc)}`, max_width = 120)
+	testing.expect(t, strings.contains(tx, "@eq:neuman_bc"), tx)
+	testing.expect(t, !strings.contains(tx, `\_`), tx)
+
+	// Unknown multi-char delimiter still keeps uniform framed box width
+	unk := ui_format_display_math(`\left\foo \frac{a}{b} \right\bar`, max_width = 80)
+	unk_lines := strings.split_lines(unk, context.temp_allocator)
+	unk_w := visible_display_width(unk_lines[0])
+	for line in unk_lines {
+		testing.expect_value(t, visible_display_width(line), unk_w)
+	}
+}

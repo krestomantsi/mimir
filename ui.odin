@@ -597,9 +597,61 @@ find_inline_dollar_math :: proc(line: string, start: int) -> (close_idx: int, ok
 }
 
 @(private = "file")
-ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style := "") {
+find_inline_delim_close :: proc(line: string, start: int, delim: string) -> (rel_close: int, ok: bool) {
+	n := len(line)
+	dlen := len(delim)
+	j := start
+	for j < n {
+		// Skip inline code spans
+		if line[j] == '`' {
+			if c := strings.index_byte(line[j + 1:], '`'); c >= 0 {
+				j += c + 2
+				continue
+			}
+		}
+		// Skip inline \( ... \) math spans
+		if line[j] == '\\' && j + 1 < n && line[j + 1] == '(' {
+			if c := strings.index(line[j + 2:], `\)`); c > 0 {
+				j += c + 4
+				continue
+			}
+		}
+		// Skip inline $...$ math spans
+		if line[j] == '$' {
+			if cidx, mok := find_inline_dollar_math(line, j); mok {
+				j = cidx + 1
+				continue
+			}
+		}
+		// Skip escaped characters
+		if line[j] == '\\' && j + 1 < n {
+			j += 2
+			continue
+		}
+		if j + dlen <= n && line[j : j + dlen] == delim {
+			if dlen == 1 && delim == "*" && j + 1 < n && line[j + 1] == '*' {
+				// Skip ** when looking for single *
+				j += 2
+				continue
+			}
+			return j - start, true
+		}
+		j += 1
+	}
+	return 0, false
+}
+
+@(private = "file")
+ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style := "", depth := 0) {
 	if len(base_style) > 0 {
 		strings.write_string(b, base_style)
+	}
+	if depth >= 8 {
+		strings.write_string(b, line)
+		if len(base_style) > 0 {
+			strings.write_string(b, ANSI_RESET)
+		}
+		return
 	}
 	i := 0
 	n := len(line)
@@ -665,10 +717,8 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 						strings.write_string(b, "\x1b]8;;")
 						strings.write_string(b, url)
 						strings.write_string(b, "\x1b\\")
-						strings.write_string(b, ANSI_UNDERLINE)
-						strings.write_string(b, ANSI_SKY)
-						strings.write_string(b, label)
-						strings.write_string(b, ANSI_RESET)
+						link_style := strings.concatenate({ANSI_UNDERLINE, ANSI_SKY}, context.temp_allocator)
+						ui_render_inline_markdown(label, b, link_style, depth + 1)
 						strings.write_string(b, "\x1b]8;;\x1b\\")
 						strings.write_string(b, ANSI_MUTED)
 						strings.write_string(b, " (")
@@ -686,10 +736,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 		}
 		// Bold: **...**
 		if i + 1 < n && line[i] == '*' && line[i + 1] == '*' {
-			if close := strings.index(line[i + 2:], "**"); close > 0 {
-				strings.write_string(b, ANSI_BOLD)
-				strings.write_string(b, line[i + 2 : i + 2 + close])
-				strings.write_string(b, ANSI_RESET)
+			if close, ok := find_inline_delim_close(line, i + 2, "**"); ok && close > 0 {
+				inner_style := strings.concatenate({base_style, ANSI_BOLD}, context.temp_allocator)
+				ui_render_inline_markdown(line[i + 2 : i + 2 + close], b, inner_style, depth + 1)
 				if len(base_style) > 0 {
 					strings.write_string(b, base_style)
 				}
@@ -699,11 +748,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 		}
 		// Strikethrough: ~~...~~
 		if i + 1 < n && line[i] == '~' && line[i + 1] == '~' {
-			if close := strings.index(line[i + 2:], "~~"); close > 0 {
-				strings.write_string(b, ANSI_MUTED)
-				strings.write_string(b, ANSI_STRIKE)
-				strings.write_string(b, line[i + 2 : i + 2 + close])
-				strings.write_string(b, ANSI_RESET)
+			if close, ok := find_inline_delim_close(line, i + 2, "~~"); ok && close > 0 {
+				inner_style := strings.concatenate({base_style, ANSI_MUTED, ANSI_STRIKE}, context.temp_allocator)
+				ui_render_inline_markdown(line[i + 2 : i + 2 + close], b, inner_style, depth + 1)
 				if len(base_style) > 0 {
 					strings.write_string(b, base_style)
 				}
@@ -713,10 +760,9 @@ ui_render_inline_markdown :: proc(line: string, b: ^strings.Builder, base_style 
 		}
 		// Italic: *...* (avoid matching list markers or spaces next to *)
 		if line[i] == '*' && i + 1 < n && line[i + 1] != ' ' && line[i + 1] != '*' {
-			if close := strings.index_byte(line[i + 1:], '*'); close > 0 && line[i + close] != ' ' {
-				strings.write_string(b, ANSI_ITALIC)
-				strings.write_string(b, line[i + 1 : i + 1 + close])
-				strings.write_string(b, ANSI_RESET)
+			if close, ok := find_inline_delim_close(line, i + 1, "*"); ok && close > 0 && line[i + close] != ' ' {
+				inner_style := strings.concatenate({base_style, ANSI_ITALIC}, context.temp_allocator)
+				ui_render_inline_markdown(line[i + 1 : i + 1 + close], b, inner_style, depth + 1)
 				if len(base_style) > 0 {
 					strings.write_string(b, base_style)
 				}
@@ -1296,16 +1342,28 @@ ui_format_markdown_line :: proc(
 			hashes += 1
 		}
 		if hashes < len(trimmed) && trimmed[hashes] == ' ' {
+			b := strings.builder_make(allocator)
+			heading_style: string
 			switch hashes {
 			case 1:
-				return fmt.aprintf("%s%s▍ %s%s%s", ANSI_BOLD, ANSI_MAGENTA, ANSI_UNDERLINE, line, ANSI_RESET, allocator = allocator)
+				heading_style = strings.concatenate({ANSI_BOLD, ANSI_MAGENTA, ANSI_UNDERLINE}, context.temp_allocator)
+				strings.write_string(&b, ANSI_BOLD)
+				strings.write_string(&b, ANSI_MAGENTA)
+				strings.write_string(&b, "▍ ")
+				strings.write_string(&b, ANSI_RESET)
 			case 2:
-				return fmt.aprintf("%s%s▍ %s%s", ANSI_BOLD, ANSI_CYAN, line, ANSI_RESET, allocator = allocator)
+				heading_style = strings.concatenate({ANSI_BOLD, ANSI_CYAN}, context.temp_allocator)
+				strings.write_string(&b, ANSI_BOLD)
+				strings.write_string(&b, ANSI_CYAN)
+				strings.write_string(&b, "▍ ")
+				strings.write_string(&b, ANSI_RESET)
 			case 3:
-				return fmt.aprintf("%s%s%s%s", ANSI_BOLD, ANSI_YELLOW, line, ANSI_RESET, allocator = allocator)
+				heading_style = strings.concatenate({ANSI_BOLD, ANSI_YELLOW}, context.temp_allocator)
 			case:
-				return fmt.aprintf("%s%s%s%s", ANSI_BOLD, ANSI_GREEN, line, ANSI_RESET, allocator = allocator)
+				heading_style = strings.concatenate({ANSI_BOLD, ANSI_GREEN}, context.temp_allocator)
 			}
+			ui_render_inline_markdown(line, &b, heading_style)
+			return strings.to_string(b)
 		}
 	}
 	// Blockquotes: > ...
@@ -1319,9 +1377,7 @@ ui_format_markdown_line :: proc(
 		strings.write_string(&b, ANSI_BLUE)
 		strings.write_string(&b, "│ ")
 		strings.write_string(&b, ANSI_RESET)
-		strings.write_string(&b, ANSI_ITALIC)
-		ui_render_inline_markdown(rest, &b)
-		strings.write_string(&b, ANSI_RESET)
+		ui_render_inline_markdown(rest, &b, ANSI_ITALIC)
 		return strings.to_string(b)
 	}
 	// Markdown tables

@@ -299,6 +299,7 @@ Slash_Command :: enum {
 	Theme,
 	Models,
 	Sudo,
+	Notify,
 	Settings,
 	Save_Settings,
 	System_Prompt,
@@ -335,6 +336,7 @@ App :: struct {
 	idle_timeout_secs:  c.long,
 	compaction:         Compaction_Config,
 	sudo_mode:          Sudo_Mode,
+	notify_mode:        Notify_Mode,
 
 	// Cached catalogue & runtime resources
 	models:         []Copilot_Model,
@@ -391,6 +393,7 @@ app_init :: proc(app: ^App) {
 	app.idle_timeout_secs = DEFAULT_STREAM_IDLE_TIMEOUT_SECS
 	app.compaction = compaction_default_config()
 	app.sudo_mode = .Ask
+	app.notify_mode = .Auto
 	app.tools = default_tools()
 	settings_load(app)
 	app.curl = curl.easy_init()
@@ -712,12 +715,13 @@ execute_turn_tool_calls :: proc(app: ^App, calls: []Tool_Call, alloc: runtime.Al
 	return false
 }
 
-agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
+agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> (ok: bool) {
 	start_tick := time.tick_now()
 	sync.mutex_lock(&app.ui.mu)
 	app.ui.task_start_tick = start_tick
 	app.ui.task_running = true
 	sync.mutex_unlock(&app.ui.mu)
+	notify_response_started(app)
 	defer {
 		elapsed := time.tick_since(start_tick)
 		sync.mutex_lock(&app.ui.mu)
@@ -728,6 +732,7 @@ agent_run_prompt :: proc(app: ^App, prompt: string, autosave := true) -> bool {
 			app.stats.last_response_duration = elapsed
 			sync.mutex_unlock(&app.stats_mu)
 		}
+		notify_response_done(app, ok, app_is_cancelled(app), elapsed)
 	}
 
 	task_input_start(app)
@@ -934,6 +939,8 @@ parse_slash_command :: proc(s: string) -> Slash_Command {
 		return .Models
 	case "/sudo":
 		return .Sudo
+	case "/notify":
+		return .Notify
 	case "/settings":
 		return .Settings
 	case "/save-settings":
@@ -1011,6 +1018,7 @@ Interactive commands (Tab to autocomplete):
   /compact [instructions]                 Compact conversation history into a summary checkpoint
   /queue [clear]                          Show or clear queued steering/follow-up messages
   /sudo [ask|off|nopasswd]                Configure bash tool sudo mode (POSIX)
+  /notify [auto|on|off|test]              Configure or test completion alerts (Zellij / Herdr)
   /settings                               Show active settings
   /save-settings                          Save current settings to settings.json
   /system-prompt                          Print the effective system prompt to stdout
@@ -1430,6 +1438,11 @@ print_settings :: proc(app: ^App) {
 		fmt.printf("tools_enabled:  %v\n", len(app.tools) > 0)
 		fmt.printf("sudo_mode:      %s\n", sudo_mode_name(app.sudo_mode))
 		fmt.printf(
+			"notify:         %s (host: %s)\n",
+			notify_mode_name(app.notify_mode),
+			term_env_describe(app.ui.term_env, context.temp_allocator),
+		)
+		fmt.printf(
 			"auto_compact:   %v (reserve=%d, keep_recent=%d)\n",
 			app.compaction.enabled,
 			app.compaction.reserve_tokens,
@@ -1477,6 +1490,12 @@ print_settings :: proc(app: ^App) {
 	kv("tools_enabled", "true" if tools_on else "false", ANSI_GREEN if tools_on else ANSI_MUTED)
 	sudo_col := ANSI_MUTED if app.sudo_mode == .Off else ANSI_YELLOW
 	kv("sudo_mode", sudo_mode_name(app.sudo_mode), sudo_col)
+	notify_col := ANSI_MUTED if app.notify_mode == .Off else ANSI_GREEN
+	kv(
+		"notify",
+		fmt.tprintf("%s (host: %s)", notify_mode_name(app.notify_mode), term_env_describe(app.ui.term_env, context.temp_allocator)),
+		notify_col,
+	)
 	compact_col := ANSI_GREEN if app.compaction.enabled else ANSI_MUTED
 	kv(
 		"auto_compact",
@@ -1734,6 +1753,31 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 			}
 		} else {
 			ui_info(app, "sudo mode: %s (options: ask, off, nopasswd)", sudo_mode_name(app.sudo_mode))
+		}
+	case .Notify:
+		if len(fields) > 1 {
+			arg := strings.to_lower(fields[1], context.temp_allocator)
+			if arg == "test" {
+				res := notify_send_test(app, context.temp_allocator)
+				ui_info(app, "test notification sent via %s", res)
+			} else if nm, nok := parse_notify_mode(arg); nok {
+				app.notify_mode = nm
+				ui_info(
+					app,
+					"notify mode set to %s (host: %s; use /save-settings to persist)",
+					notify_mode_name(app.notify_mode),
+					term_env_describe(app.ui.term_env, context.temp_allocator),
+				)
+			} else {
+				ui_error(app, fmt.tprintf("invalid notify option %q (auto|on|off|test)", fields[1]))
+			}
+		} else {
+			ui_info(
+				app,
+				"notify: %s (detected host: %s; options: auto, on, off, test)",
+				notify_mode_name(app.notify_mode),
+				term_env_describe(app.ui.term_env, context.temp_allocator),
+			)
 		}
 	case .Settings:
 		print_settings(app)
@@ -2054,6 +2098,8 @@ cmd_chat :: proc(app: ^App, args: []string) -> int {
 	}
 
 	ui_banner(app)
+	notify_herdr_status(app, .Idle)
+	defer notify_herdr_status(app, .Idle)
 	if flags.resume {
 		print_restored_history(app)
 	}

@@ -49,6 +49,7 @@ Settings :: struct {
 	compaction_reserve_tokens: i64    `json:"compaction_reserve_tokens,omitempty"`,
 	compaction_keep_recent:    i64    `json:"compaction_keep_recent_tokens,omitempty"`,
 	sudo_mode:                 string `json:"sudo_mode,omitempty"`,
+	notify:                    string `json:"notify,omitempty"`,
 }
 
 settings_file_path :: proc(allocator := context.allocator) -> (path: string, ok: bool) {
@@ -149,6 +150,11 @@ settings_apply_file :: proc(app: ^App, path: string, is_override := false) -> bo
 			app.sudo_mode = sm
 		}
 	}
+	if len(settings.notify) > 0 {
+		if nm, nok := parse_notify_mode(settings.notify); nok {
+			app.notify_mode = nm
+		}
+	}
 	return true
 }
 
@@ -191,6 +197,7 @@ settings_save :: proc(app: ^App) -> (path: string, err_msg: string) {
 		compaction_reserve_tokens = app.compaction.reserve_tokens,
 		compaction_keep_recent    = app.compaction.keep_recent_tokens,
 		sudo_mode                 = sudo_mode_name(app.sudo_mode),
+		notify                    = notify_mode_name(app.notify_mode),
 	}
 	data, merr := json.marshal(settings, {pretty = true}, context.temp_allocator)
 	if merr != nil {

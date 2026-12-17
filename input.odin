@@ -31,6 +31,7 @@ SLASH_COMMANDS :: [?]Slash_Command_Spec{
 	{"/theme", "/theme [name]", true},
 	{"/models", "/models", false},
 	{"/sudo", "/sudo [ask|off|nopasswd]", true},
+	{"/notify", "/notify [auto|on|off|test]", true},
 	{"/settings", "/settings", false},
 	{"/save-settings", "/save-settings", false},
 	{"/system-prompt", "/system-prompt", false},
@@ -318,6 +319,12 @@ collect_completions :: proc(
 		}
 	case .Sudo:
 		for opt in ([?]string{"ask", "off", "nopasswd"}) {
+			if strings.has_prefix(opt, prefix) {
+				append(&matches, opt)
+			}
+		}
+	case .Notify:
+		for opt in ([?]string{"auto", "on", "off", "test"}) {
 			if strings.has_prefix(opt, prefix) {
 				append(&matches, opt)
 			}
@@ -1358,7 +1365,7 @@ task_footer_begin :: proc(app: ^App) {
 	}
 	// Zellij discards lines scrolled off the top of a partial-screen DECSTBM region
 	// instead of pushing them to scrollback, which breaks Zellij scroll mode.
-	if os.get_env("ZELLIJ", context.temp_allocator) != "" || os.get_env("ZELLIJ_SESSION_NAME", context.temp_allocator) != "" {
+	if app.ui.term_env.in_zellij {
 		return
 	}
 	_ = platform_consume_resize()

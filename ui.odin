@@ -60,6 +60,7 @@ UI_Phase :: enum {
 UI_State :: struct {
 	mu:                sync.Mutex,
 	is_tty:            bool,
+	term_env:          Term_Env,
 	phase:             UI_Phase,
 	cursor_drawn:      bool,
 	cursor_on:         bool,
@@ -101,6 +102,7 @@ ui_init :: proc() -> UI_State {
 	}
 	return UI_State{
 		is_tty        = is_term,
+		term_env      = detect_term_env(),
 		md_line_buf   = strings.builder_make(context.allocator),
 		md_table_rows = make([dynamic]string, 0, 16, context.allocator),
 		md_math_lines = make([dynamic]string, 0, 8, context.allocator),
@@ -3034,6 +3036,7 @@ ui_help_print :: proc(app: ^App) {
 			items = {
 				{"/theme [name]", "List or switch color theme"},
 				{"/sudo [ask|off|nopasswd]", "Configure bash sudo mode"},
+				{"/notify [auto|on|off|test]", "Configure or test completion alerts"},
 				{"/settings", "Show active configuration"},
 				{"/save-settings", "Persist current settings"},
 				{"/system-prompt", "Print effective system prompt"},

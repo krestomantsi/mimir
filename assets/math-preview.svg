@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 430" width="880" height="430" role="img" aria-label="mimir native terminal LaTeX math rendering in Catppuccin Latte theme">
+  <defs>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#4c4f69" flood-opacity="0.11"/>
+    </filter>
+  </defs>
+
+  <!-- Outer container (Catppuccin Latte Base #eff1f5) -->
+  <rect x="12" y="10" width="856" height="406" rx="12" fill="#eff1f5" stroke="#bcc0cc" stroke-width="1.2" filter="url(#shadow)"/>
+
+  <!-- Header bar (Mantle #e6e9ef) -->
+  <path d="M24 10 H856 Q868 10 868 22 V44 H12 V22 Q12 10 24 10 Z" fill="#e6e9ef"/>
+  <line x1="12" y1="44" x2="868" y2="44" stroke="#ccd0da" stroke-width="1"/>
+  <circle cx="34" cy="27" r="5.5" fill="#d20f39"/>
+  <circle cx="52" cy="27" r="5.5" fill="#df8e1d"/>
+  <circle cx="70" cy="27" r="5.5" fill="#40a02b"/>
+  <text x="440" y="31" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600" fill="#5c5f77">Native Terminal LaTeX Math Renderer (math.odin · zero external TeX)</text>
+
+  <!-- Column headers -->
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="12" font-weight="700">
+    <text x="34" y="68" fill="#8839ef">RAW LATEX INPUT</text>
+    <text x="466" y="68" fill="#179299">RENDERED 2D UNICODE OUTPUT IN MIMIR</text>
+  </g>
+  <line x1="440" y1="54" x2="440" y2="354" stroke="#ccd0da" stroke-width="1" stroke-dasharray="4 4"/>
+
+  <!-- Row 1: Quadratic formula -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">
+    <rect x="28" y="78" width="396" height="62" rx="6" fill="#e6e9ef"/>
+    <text x="40" y="102" fill="#5c5f77">$$</text>
+    <text x="40" y="122" fill="#4c4f69">x = \frac{-b \pm \sqrt{b^2 - 4ac}}{2a}</text>
+
+    <rect x="456" y="78" width="396" height="62" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="472" y="97" fill="#04a5e5" xml:space="preserve">       -b ± √(b² - 4ac)</text>
+    <text x="472" y="114" fill="#04a5e5" xml:space="preserve">  x = ─────────────────</text>
+    <text x="472" y="131" fill="#04a5e5" xml:space="preserve">             2a</text>
+
+    <!-- Row 2: Basel summation -->
+    <rect x="28" y="150" width="396" height="62" rx="6" fill="#e6e9ef"/>
+    <text x="40" y="174" fill="#5c5f77">$$</text>
+    <text x="40" y="194" fill="#4c4f69">\sum_{i=1}^{n} \frac{1}{i^2} = \frac{\pi^2}{6}</text>
+
+    <rect x="456" y="150" width="396" height="62" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="472" y="169" fill="#04a5e5" xml:space="preserve">    n    1    π²</text>
+    <text x="472" y="186" fill="#04a5e5" xml:space="preserve">    ∑   ─── = ──</text>
+    <text x="472" y="203" fill="#04a5e5" xml:space="preserve">  i = 1  i²    6</text>
+
+    <!-- Row 3: Definite integral -->
+    <rect x="28" y="222" width="396" height="62" rx="6" fill="#e6e9ef"/>
+    <text x="40" y="246" fill="#5c5f77">\[</text>
+    <text x="40" y="266" fill="#4c4f69">\int_{0}^{\infty} e^{-x} dx = 1</text>
+
+    <rect x="456" y="222" width="396" height="62" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="472" y="241" fill="#04a5e5" xml:space="preserve">   ⌠∞</text>
+    <text x="472" y="258" fill="#04a5e5" xml:space="preserve">   │  e^(-x) dx = 1</text>
+    <text x="472" y="275" fill="#04a5e5" xml:space="preserve">   ⌡0</text>
+
+    <!-- Row 4: Matrix -->
+    <rect x="28" y="294" width="396" height="54" rx="6" fill="#e6e9ef"/>
+    <text x="40" y="317" fill="#4c4f69">A = \begin{pmatrix} a &amp; b \\ c &amp; d</text>
+    <text x="40" y="335" fill="#4c4f69">    \end{pmatrix}</text>
+
+    <rect x="456" y="294" width="396" height="54" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="472" y="316" fill="#04a5e5" xml:space="preserve">      ⎛ a  b ⎞</text>
+    <text x="472" y="335" fill="#04a5e5" xml:space="preserve">  A = ⎝ c  d ⎠</text>
+  </g>
+
+  <!-- Footer bar highlighting inline math & smart false-positive avoidance -->
+  <rect x="28" y="362" width="824" height="40" rx="6" fill="#dce0e8"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">
+    <text x="42" y="380" fill="#40a02b" font-weight="700">Inline:</text>
+    <text x="98" y="380" fill="#04a5e5">e^(iπ) + 1 = 0</text>
+    <text x="212" y="380" fill="#6c6f85">·</text>
+    <text x="226" y="380" fill="#04a5e5">∀x ∈ ℝ, x² ≥ 0</text>
+    <text x="348" y="380" fill="#6c6f85">·</text>
+    <text x="362" y="380" fill="#04a5e5">√x + ³√(x + 1)</text>
+    <text x="42" y="396" fill="#5c5f77">Smart detection: preserves currency (<tspan fill="#4c4f69" font-weight="600">$5–$20</tspan>), shell vars (<tspan fill="#4c4f69" font-weight="600">$HOME</tspan>), and <tspan fill="#4c4f69" font-weight="600">`code spans`</tspan>; auto-collapses on narrow terminals.</text>
+  </g>
+</svg>

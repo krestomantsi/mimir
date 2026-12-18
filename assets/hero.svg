@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 460" width="880" height="460" role="img" aria-label="mimir interactive terminal UI in Catppuccin Latte theme">
+  <defs>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#4c4f69" flood-opacity="0.12"/>
+    </filter>
+  </defs>
+
+  <!-- Window frame (Catppuccin Latte Base #eff1f5) -->
+  <rect x="12" y="10" width="856" height="436" rx="12" fill="#eff1f5" stroke="#bcc0cc" stroke-width="1.2" filter="url(#shadow)"/>
+
+  <!-- Title bar (Mantle #e6e9ef) -->
+  <path d="M24 10 H856 Q868 10 868 22 V44 H12 V22 Q12 10 24 10 Z" fill="#e6e9ef"/>
+  <line x1="12" y1="44" x2="868" y2="44" stroke="#ccd0da" stroke-width="1"/>
+  <circle cx="34" cy="27" r="5.5" fill="#d20f39"/>
+  <circle cx="52" cy="27" r="5.5" fill="#df8e1d"/>
+  <circle cx="70" cy="27" r="5.5" fill="#40a02b"/>
+  <text x="440" y="31" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5" font-weight="600" fill="#5c5f77">mimir — ~/projects/mimir (catppuccin-latte)</text>
+
+  <!-- Top session banner -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12.5">
+    <text x="30" y="70" fill="#8839ef" font-weight="700">mimir</text>
+    <text x="74" y="70" fill="#6c6f85">· native Odin coding agent · 1.46 MiB binary · 0 runtime deps</text>
+
+    <!-- User prompt -->
+    <rect x="28" y="84" width="824" height="32" rx="6" fill="#e6e9ef"/>
+    <text x="40" y="104" fill="#1e66f5" font-weight="700">&gt;</text>
+    <text x="56" y="104" fill="#4c4f69">Explain the quadratic solver in math.odin and verify the test suite passes.</text>
+
+    <!-- Parallel tool calls -->
+    <text x="30" y="138" fill="#179299" font-weight="700">● read</text>
+    <text x="86" y="138" fill="#6c6f85">math.odin:1-120</text>
+    <text x="220" y="138" fill="#40a02b">✓ 120 lines</text>
+
+    <text x="330" y="138" fill="#179299" font-weight="700">● bash</text>
+    <text x="386" y="138" fill="#6c6f85">odin test .</text>
+    <text x="480" y="138" fill="#40a02b">✓ 24/24 passed (0.8s)</text>
+
+    <!-- Assistant response -->
+    <text x="30" y="170" fill="#4c4f69">The built-in parser converts LaTeX expressions directly into 2D Unicode boxes.</text>
+    <text x="30" y="190" fill="#4c4f69">For inline math like</text>
+    <text x="188" y="190" fill="#04a5e5" font-weight="600">∀x ∈ ℝ, ax² + bx + c = 0</text>
+    <text x="382" y="190" fill="#4c4f69">with roots given by:</text>
+
+    <!-- Framed 2D display math box (actual math.odin layout) -->
+    <rect x="44" y="204" width="330" height="82" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="62" y="226" fill="#04a5e5" xml:space="preserve">       -b ± √(b² - 4ac)</text>
+    <text x="62" y="248" fill="#04a5e5" xml:space="preserve">  x = ─────────────────</text>
+    <text x="62" y="270" fill="#04a5e5" xml:space="preserve">             2a</text>
+
+    <!-- Right-side compact summary card -->
+    <rect x="404" y="204" width="448" height="82" rx="6" fill="#e6e9ef" stroke="#ccd0da" stroke-width="1"/>
+    <text x="420" y="226" fill="#8839ef" font-weight="700">Live Session</text>
+    <text x="420" y="248" fill="#4c4f69">• Built-in pure-Odin tools: <tspan fill="#179299">read, edit, grep, find_files</tspan></text>
+    <text x="420" y="268" fill="#4c4f69">• Host alerts: <tspan fill="#40a02b">zellij</tspan> + <tspan fill="#1e66f5">herdr-app (OSC 7501)</tspan></text>
+
+    <!-- Completion & notification line -->
+    <text x="30" y="314" fill="#40a02b" font-weight="600">✓ All 24 unit tests pass.</text>
+    <text x="234" y="314" fill="#6c6f85">Done in 3.2s · 1,420 in · 310 out · $0.0089 · notified zellij</text>
+
+    <!-- Live input queue preview -->
+    <rect x="28" y="330" width="824" height="30" rx="6" fill="#dce0e8"/>
+    <text x="40" y="349" fill="#df8e1d" font-weight="700">queue [1]</text>
+    <text x="116" y="349" fill="#5c5f77">Next: /parallel explore "audit notify.odin" "audit subagent.odin"</text>
+
+    <!-- Prompt input line -->
+    <line x1="28" y1="376" x2="852" y2="376" stroke="#ccd0da" stroke-width="1"/>
+    <text x="30" y="398" fill="#1e66f5" font-weight="700">mimir&gt;</text>
+    <text x="82" y="398" fill="#4c4f69">/theme catppuccin-latte</text>
+    <rect x="262" y="385" width="7.5" height="16" fill="#1e66f5" opacity="0.85"/>
+  </g>
+
+  <!-- Pinned Status Bar -->
+  <path d="M12 414 H868 V434 Q868 446 856 446 H24 Q12 446 12 434 Z" fill="#ccd0da"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">
+    <text x="26" y="434" fill="#4c4f69" font-weight="700">copilot</text>
+    <text x="82" y="434" fill="#6c6f85">│</text>
+    <text x="96" y="434" fill="#1e66f5" font-weight="600">gemini-4-neon</text>
+    <text x="200" y="434" fill="#6c6f85">│</text>
+    <text x="214" y="434" fill="#8839ef">think: low</text>
+    <text x="292" y="434" fill="#6c6f85">│</text>
+    <text x="306" y="434" fill="#179299">ctx: 4.2k / 128k (3%)</text>
+    <text x="470" y="434" fill="#6c6f85">│</text>
+    <text x="484" y="434" fill="#40a02b">RSS: 19 MiB</text>
+    <text x="854" y="434" text-anchor="end" fill="#5c5f77">notify: auto (zellij)</text>
+  </g>
+</svg>

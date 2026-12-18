@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 350" width="880" height="350" role="img" aria-label="mimir footprint and memory benchmark comparison in Catppuccin Latte theme">
+  <defs>
+    <filter id="shadow" x="-4%" y="-4%" width="108%" height="110%">
+      <feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#4c4f69" flood-opacity="0.11"/>
+    </filter>
+  </defs>
+
+  <!-- Outer card (Catppuccin Latte Base #eff1f5) -->
+  <rect x="12" y="10" width="856" height="326" rx="12" fill="#eff1f5" stroke="#bcc0cc" stroke-width="1.2" filter="url(#shadow)"/>
+
+  <!-- Top stat cards -->
+  <g font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif">
+    <!-- Stat 1 -->
+    <rect x="30" y="28" width="194" height="72" rx="8" fill="#e6e9ef" stroke="#ccd0da"/>
+    <text x="46" y="54" font-size="22" font-weight="800" fill="#1e66f5">1.46 MiB</text>
+    <text x="46" y="75" font-size="12" font-weight="600" fill="#4c4f69">Native Release Binary</text>
+    <text x="46" y="90" font-size="10.5" fill="#6c6f85">Single compiled Odin executable</text>
+
+    <!-- Stat 2 -->
+    <rect x="238" y="28" width="194" height="72" rx="8" fill="#e6e9ef" stroke="#ccd0da"/>
+    <text x="254" y="54" font-size="22" font-weight="800" fill="#40a02b">18–79 MiB</text>
+    <text x="254" y="75" font-size="12" font-weight="600" fill="#4c4f69">Peak Process RSS</text>
+    <text x="254" y="90" font-size="10.5" fill="#6c6f85">Up to 17× lower than JS harnesses</text>
+
+    <!-- Stat 3 -->
+    <rect x="446" y="28" width="194" height="72" rx="8" fill="#e6e9ef" stroke="#ccd0da"/>
+    <text x="462" y="54" font-size="22" font-weight="800" fill="#8839ef">Instant</text>
+    <text x="462" y="75" font-size="12" font-weight="600" fill="#4c4f69">Cold Startup</text>
+    <text x="462" y="90" font-size="10.5" fill="#6c6f85">No Node / Bun / Python VM warmup</text>
+
+    <!-- Stat 4 -->
+    <rect x="654" y="28" width="196" height="72" rx="8" fill="#e6e9ef" stroke="#ccd0da"/>
+    <text x="670" y="54" font-size="22" font-weight="800" fill="#179299">0 Runtimes</text>
+    <text x="670" y="75" font-size="12" font-weight="600" fill="#4c4f69">Minimal Dependencies</text>
+    <text x="670" y="90" font-size="10.5" fill="#6c6f85">Pure Odin tools · Pi ARM64 ready</text>
+  </g>
+
+  <!-- Memory comparison chart title & legend -->
+  <line x1="30" y1="118" x2="850" y2="118" stroke="#ccd0da" stroke-width="1"/>
+  <text x="30" y="142" font-family="ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif" font-size="13.5" font-weight="700" fill="#4c4f69">Peak Harness Memory (VmHWM, median of 3 runs — lower is better)</text>
+
+  <rect x="652" y="130" width="12" height="12" rx="3" fill="#1e66f5"/>
+  <text x="670" y="141" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#4c4f69">mimir (Odin)</text>
+  <rect x="760" y="130" width="12" height="12" rx="3" fill="#acb0be"/>
+  <text x="778" y="141" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12" font-weight="600" fill="#5c5f77">omp v19.4.9</text>
+
+  <!-- Scale: max 400 MiB = 560 px (1.4 px per MiB), bar x starts at 215 -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">
+    <!-- Task 1 -->
+    <text x="30" y="176" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#4c4f69">1. Codebase Audit</text>
+    <text x="30" y="192" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#6c6f85">Read-only + odin test</text>
+    <rect x="215" y="162" width="110.6" height="16" rx="4" fill="#1e66f5"/>
+    <text x="333" y="174" fill="#1e66f5" font-weight="700">79.0 MiB</text>
+    <rect x="215" y="182" width="513.7" height="16" rx="4" fill="#acb0be"/>
+    <text x="736" y="194" fill="#5c5f77">366.9 MiB</text>
+
+    <!-- Task 2 -->
+    <text x="30" y="232" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#4c4f69">2. Feature + Tests</text>
+    <text x="30" y="248" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#6c6f85">Odin CLI subcommand</text>
+    <rect x="215" y="218" width="47.2" height="16" rx="4" fill="#1e66f5"/>
+    <text x="270" y="230" fill="#1e66f5" font-weight="700">33.7 MiB</text>
+    <rect x="215" y="238" width="498.0" height="16" rx="4" fill="#acb0be"/>
+    <text x="721" y="250" fill="#5c5f77">355.7 MiB</text>
+
+    <!-- Task 3 -->
+    <text x="30" y="288" font-family="ui-sans-serif, system-ui, sans-serif" font-size="12.5" font-weight="600" fill="#4c4f69">3. Greenfield SQL</text>
+    <text x="30" y="304" font-family="ui-sans-serif, system-ui, sans-serif" font-size="10.5" fill="#6c6f85">Python + 20+ tests</text>
+    <rect x="215" y="274" width="25.5" height="16" rx="4" fill="#1e66f5"/>
+    <text x="248" y="286" fill="#1e66f5" font-weight="700">18.2 MiB</text>
+    <rect x="215" y="294" width="449.5" height="16" rx="4" fill="#acb0be"/>
+    <text x="672" y="306" fill="#5c5f77">321.1 MiB</text>
+  </g>
+</svg>

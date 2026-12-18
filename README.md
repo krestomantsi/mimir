@@ -3,6 +3,51 @@
 Minimal coding agent harness supporting GitHub Copilot, Google Gemini, Ollama (local/remote), and ABS SIERRA, written in [Odin](https://odin-lang.org/) using only Odin's `core:` standard library and `vendor:curl` (system `libcurl` for HTTPS/TLS).
 This was made because I needed a harness that was minimal, with no js dependencies/runtime so i can easily run it on my rasberry-pi. Also for fun.
 
+![mimir interactive terminal UI in Catppuccin Latte theme](assets/hero.svg)
+
+## Features
+
+### Fast Startup, Low Memory & Tiny Binary
+
+`mimir` compiles directly to a native ~1.5 MiB executable with no interpreter or JIT warmup. It starts instantaneously and stays between **18–79 MiB** peak RSS on real multi-step coding tasks (see [Benchmarks](#benchmarks)), making it comfortable on everything from laptops to a Raspberry Pi.
+
+![mimir footprint and memory comparison](assets/footprint.svg)
+
+### Zero Runtime Dependencies
+
+- **No Node.js, Bun, or Python runtime** required.
+- **Pure-Odin built-in coding tools** (`read`, `write`, `edit`, `list_dir`, `find_files`, `grep`, `bash`) — no external `ripgrep`, `fd`, or `ls` binaries needed.
+- **Self-contained Windows release**: `mimir.exe` statically links `vendor:curl` (no external `libcurl.dll`); Linux builds only need system `libcurl` and `zlib`.
+
+### Native Terminal LaTeX Math Rendering
+
+Built-in recursive-descent LaTeX parser and 2D Unicode box renderer (`math.odin`) — no external TeX engine or terminal image protocol required:
+
+- Renders **inline** (`$...$`, `\(...\)`) and **display** (`$$...$$`, `\[...\]`) math: stacked fractions, binomials, square & n-th roots, superscripts/subscripts, big operators (`\sum`, `\int`, `\prod`), matrices (`pmatrix`, `cases`, etc.), accents, and styles (`\mathbb`, `\mathcal`, `\mathbf`).
+- **False-positive safe**: leaves currency (`$5`, `$10–$20`), shell variables (`$HOME`), and inline `` `code spans` `` untouched, and automatically collapses wide 2D equations to 1D Unicode on narrow terminals.
+
+![mimir native terminal LaTeX math rendering](assets/math-preview.svg)
+
+### Completion Notifications for Zellij & Herdr
+
+`mimir` automatically detects your terminal host at launch (`notify.odin`) and alerts you when long-running responses finish — even when Zellij is nested inside Herdr:
+
+- **Zellij**: sends native toast alerts via `zellij prompt notify` and automatically enables Zellij scrollback-safe rendering.
+- **herdr-app / herdr-core**: emits live **OSC 7501** agent status transitions (`working` → `done` / `error` / `idle`).
+- **herdr TUI**: triggers `herdr notification show` with completion sounds.
+- **Any compatible terminal**: supports standard **OSC 9** notifications when forced with `/notify on`.
+- Configure or test anytime with `/notify [auto|on|off|test]`.
+
+![mimir notifications for Zellij and Herdr](assets/notifications.svg)
+
+### More Built-In Capabilities
+
+- **Multi-Provider Support**: Switch between GitHub Copilot (OAuth device flow + Enterprise), Google Gemini, Ollama (local/remote), and ABS SIERRA mid-session with `/provider`.
+- **Sub-Agents & Parallel Execution**: Spawn isolated `explore` (read-only, concurrent) and `worker` (full coding, optional `git worktree` isolation) sub-agents via `/subagent` and `/parallel`.
+- **Full Session Lifecycle & Context Compaction**: Auto-saving sessions under `~/.config/mimir/sessions/`, search (`/sessions`), `/restore`, `/fork`, `/rewind`, Markdown/HTML `/export`, and automatic or manual `/compact`.
+- **Live Input Queue & Raw-Mode TUI**: Type and queue follow-up prompts while the agent is still working (`/queue`), Tab autocomplete for slash commands, command history, and a pinned status bar.
+- **34 Built-In Color Themes**: Includes Catppuccin (`catppuccin-latte`, `mocha`, `macchiato`, `frappe`), Rose Pine, Kanagawa, Tokyo Night, GitHub Dark/Light, Everforest, Vesper, Deepwhite, Nvluna, and more (`/theme`).
+
 ## Installation
 
 ### Prebuilt Binaries
@@ -127,7 +172,7 @@ In an interactive session, change the active model, thinking mode, or color them
 
 Settings are saved to `~/.config/mimir/settings.json` and loaded automatically on startup. The file includes the provider, model, thinking level, color theme, API mode, system prompt, max turns, request/idle timeouts, compaction settings, and whether coding tools are enabled. CLI flags still override their corresponding saved values.
 
-Other interactive commands: `/provider`, `/theme`, `/settings`, `/system-prompt`, `/sessions [query]`, `/save [id]`, `/restore [id|#|last]`, `/fork [turn#] [id]`, `/rewind [turn#]`, `/export [path.md|path.html]`, `/subagent`, `/parallel`, `/compact [instructions]`, `/queue [clear]`, `/clear`, `/help`, `/quit`.
+Other interactive commands: `/provider`, `/theme`, `/notify [auto|on|off|test]`, `/settings`, `/system-prompt`, `/sessions [query]`, `/save [id]`, `/restore [id|#|last]`, `/fork [turn#] [id]`, `/rewind [turn#]`, `/export [path.md|path.html]`, `/subagent`, `/parallel`, `/compact [instructions]`, `/queue [clear]`, `/clear`, `/help`, `/quit`.
 
 ## Benchmarks
 
@@ -289,6 +334,8 @@ Run `python3 -m unittest discover -s tests -v` and ensure all tests pass.
 - `compaction.odin` — Manual and automatic context compaction
 - `settings.odin` — Persistent settings (`~/.config/mimir/settings.json`)
 - `themes.odin` — Built-in color themes and terminal palette rendering
+- `math.odin` — Native LaTeX math parser and 2D Unicode box renderer
+- `notify.odin` — Host detection and completion notifications (Zellij, herdr-app OSC 7501, herdr TUI, OSC 9)
 - `input.odin` — Raw-mode line editor, Tab completion, history, and live input queue
 - `ui.odin` — Terminal UI rendering, status bar, and streaming output
 - `platform_posix.odin` / `platform_windows.odin` — OS-specific terminal, resize, signal, and shell handling

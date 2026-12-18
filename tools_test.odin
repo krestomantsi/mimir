@@ -169,17 +169,68 @@ test_sierra_auth_and_models_parsing :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(hdrs), 2)
 	testing.expect_value(t, hdrs[0], "Api-Key: abs_test_key_12345")
 
-	// Parsing GET /v1/chat/completions/models response per SIERRA OpenAPI spec
-	sample_json := `{"models":[{"model":"gpt-4o","provider":"openai","description":"Flagship model","default_max_tokens":4096,"default_temperature":0.7,"min_temperature":0,"max_temperature":2,"supports_structured_outputs":true},{"model":"claude-3-7-sonnet","provider":"anthropic","default_max_tokens":8192}]}`
+	// Parsing GET /v1/chat/completions/models response per SIERRA OpenAPI v1.6.0 spec
+	sample_json := `{"models":[{"model":"gpt-6.1-sol","provider":"openai","description":"Flagship model","default_max_tokens":128000,"default_temperature":1,"min_temperature":1,"max_temperature":1,"supports_structured_outputs":true},{"model":"claude-sonnet-5-5","provider":"anthropic","default_max_tokens":128000},{"model":"grok-4.6","provider":"grok","default_max_tokens":128000}]}`
 	models, err := sierra_parse_models_json(sample_json, context.temp_allocator)
 	testing.expect_value(t, err, "")
-	testing.expect_value(t, len(models), 2)
-	testing.expect_value(t, models[0].id, "gpt-4o")
+	testing.expect_value(t, len(models), 3)
+	testing.expect_value(t, models[0].id, "gpt-6.1-sol")
 	testing.expect_value(t, models[0].vendor, "openai")
-	testing.expect_value(t, models[0].capabilities.limits.max_output_tokens, i64(4096))
+	testing.expect_value(t, models[0].capabilities.limits.max_output_tokens, i64(128000))
+	testing.expect_value(t, models[0].capabilities.limits.max_context_window_tokens, i64(272000))
+	testing.expect(t, models[0].capabilities.supports.tool_calls)
 	testing.expect(t, models[0].model_picker_enabled)
-	testing.expect_value(t, models[1].id, "claude-3-7-sonnet")
+	testing.expect_value(t, models[1].id, "claude-sonnet-5-5")
 	testing.expect_value(t, models[1].vendor, "anthropic")
+	testing.expect_value(t, models[1].capabilities.limits.max_context_window_tokens, i64(272000))
+	testing.expect(t, !models[1].capabilities.supports.tool_calls)
+	testing.expect_value(t, models[2].id, "grok-4.6")
+	testing.expect_value(t, models[2].vendor, "grok")
+	testing.expect_value(t, models[2].capabilities.limits.max_context_window_tokens, i64(200000))
+	testing.expect(t, !models[2].capabilities.supports.tool_calls)
+
+	// SIERRA tool-rejection error classification
+	testing.expect(t, sierra_is_tools_unsupported_error(`{"error":{"message":"Function tools with reasoning_effort are not supported for gpt-6.1-sol in /v1/chat/completions.","type":"invalid_request_error","param":"reasoning_effort"}}`))
+	testing.expect(t, sierra_is_tools_unsupported_error(`{"error":{"message":"anthropic models do not support tool calling in /v1/chat/completions","type":"unsupported_feature"}}`))
+	testing.expect(t, sierra_is_tools_unsupported_error(`{"error":{"message":"grok models do not support tool calling in this endpoint","type":"unsupported_feature"}}`))
+	testing.expect(t, !sierra_is_tools_unsupported_error(`{"error":{"message":"Unsupported value: 'temperature' does not support 99","type":"invalid_request_error","param":"temperature"}}`))
+
+	// Request serialization for non-tool SIERRA model omits tools, tool_calls, and role:"tool"
+	sierra_app: App
+	sierra_app.auth = sierra_auth
+	sierra_app.models = models
+	sierra_app.tools = default_tools()
+	sierra_app.turns = make([dynamic]Turn, 0, 3, context.temp_allocator)
+	append(&sierra_app.turns, Turn{role = .User, text = "check main.odin"})
+	append(&sierra_app.turns, Turn{
+		role       = .Assistant,
+		tool_calls = []Tool_Call{{id = "call_1", name = "read", arguments = `{"path":"main.odin"}`}},
+	})
+	append(&sierra_app.turns, Turn{role = .Tool_Result, call_id = "call_1", text = "package mimir"})
+
+	sierra_app.model = "claude-sonnet-5-5"
+	testing.expect(t, !copilot_model_supports_tools(&sierra_app))
+	cpath, cbody := build_request_json(&sierra_app, .Chat)
+	testing.expect_value(t, cpath, "/v1/chat/completions")
+	testing.expect(t, !strings.contains(cbody, `"tools":[`), cbody)
+	testing.expect(t, !strings.contains(cbody, `"tool_calls":[`), cbody)
+	testing.expect(t, !strings.contains(cbody, `"role":"tool"`), cbody)
+	testing.expect(t, strings.contains(cbody, `[Called tools: read]`), cbody)
+	testing.expect(t, strings.contains(cbody, `[Tool result]`), cbody)
+	testing.expect(t, strings.contains(cbody, `(none)`), cbody)
+
+	// OpenAI SIERRA model sends tools normally, and disable_tools=true strips them cleanly
+	sierra_app.model = "gpt-6.1-sol"
+	testing.expect(t, copilot_model_supports_tools(&sierra_app))
+	_, gbody := build_request_json(&sierra_app, .Chat)
+	testing.expect(t, strings.contains(gbody, `"tools":[`), gbody)
+	testing.expect(t, strings.contains(gbody, `"tool_calls":[`), gbody)
+	testing.expect(t, strings.contains(gbody, `"role":"tool"`), gbody)
+
+	_, gbody_notools := build_request_json(&sierra_app, .Chat, disable_tools = true)
+	testing.expect(t, !strings.contains(gbody_notools, `"tools":[`), gbody_notools)
+	testing.expect(t, !strings.contains(gbody_notools, `"tool_calls":[`), gbody_notools)
+	testing.expect(t, !strings.contains(gbody_notools, `"role":"tool"`), gbody_notools)
 
 	// Parse login args for sierra
 	la, lerr := parse_login_args({"sierra", "--url", "https://custom.example.com"})

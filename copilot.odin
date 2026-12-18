@@ -203,6 +203,58 @@ Sierra_Model_Info :: struct {
 	supports_structured_outputs: bool   `json:"supports_structured_outputs"`,
 }
 
+copilot_model_supports_tools :: proc(app: ^App) -> bool {
+	prov := auth_provider(app.auth)
+	if prov != .Sierra && prov != .Ollama {
+		return true
+	}
+	if m, ok := copilot_find_model(app); ok {
+		return m.capabilities.supports.tool_calls
+	}
+	if prov == .Sierra {
+		lower := strings.to_lower(app.model, context.temp_allocator)
+		if strings.has_prefix(lower, "claude") || strings.has_prefix(lower, "grok") {
+			return false
+		}
+	}
+	return true
+}
+
+sierra_known_context_window :: proc(model_id: string) -> i64 {
+	lower := strings.to_lower(model_id, context.temp_allocator)
+	switch lower {
+	case "gpt-6.1-sol", "gpt-6-luna", "claude-sonnet-5-5", "claude-opus-5-5":
+		return 272_000
+	case "grok-4.6":
+		return 200_000
+	}
+	return 0
+}
+
+sierra_is_tools_unsupported_error :: proc(raw_err: string) -> bool {
+	lower := strings.to_lower(raw_err, context.temp_allocator)
+	if strings.contains(lower, "function tools with reasoning_effort are not supported") {
+		return true
+	}
+	if strings.contains(lower, "do not support tool calling") {
+		return true
+	}
+	if strings.contains(lower, "unsupported_feature") && strings.contains(lower, "tool") {
+		return true
+	}
+	return false
+}
+
+@(private = "file")
+sierra_mark_model_no_tools :: proc(app: ^App, model_id: string) {
+	for &m in app.models {
+		if m.id == model_id {
+			m.capabilities.supports.tool_calls = false
+			return
+		}
+	}
+}
+
 sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocator) -> (models: []Copilot_Model, err_msg: string) {
 	parsed: struct {
 		models: []Sierra_Model_Info `json:"models"`,
@@ -222,7 +274,12 @@ sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocato
 		}
 		out[i].capabilities.type = strings.clone("chat", allocator)
 		out[i].capabilities.limits.max_output_tokens = sm.default_max_tokens
-		out[i].capabilities.supports.tool_calls = true
+		if ctx := sierra_known_context_window(sm.model); ctx > 0 {
+			out[i].capabilities.limits.max_context_window_tokens = ctx
+		}
+		// Per SIERRA /v1/chat/completions docs, only OpenAI models support function tool calling;
+		// Anthropic and Grok models return 400 unsupported_feature if tools/tool_calls are sent.
+		out[i].capabilities.supports.tool_calls = strings.equal_fold(sm.provider, "openai")
 	}
 	return out, ""
 }
@@ -588,9 +645,10 @@ anthropic_thinking_params :: proc(app: ^App) -> (max_tokens: int, budget_tokens:
 	return max_tok, budget
 }
 
-build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: string) {
+build_request_json :: proc(app: ^App, api: API_Mode, disable_tools := false) -> (path: string, body: string) {
 	b := strings.builder_make(context.temp_allocator)
-	sys_prompt := effective_system_prompt(app, context.temp_allocator)
+	send_tools := !disable_tools && len(app.tools) > 0 && copilot_model_supports_tools(app)
+	sys_prompt := effective_system_prompt(app, context.temp_allocator, include_tools = send_tools)
 	switch api {
 	case .Responses:
 		path = "/responses"
@@ -828,49 +886,71 @@ build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: str
 				strings.write_byte(&b, '}')
 			case .Assistant:
 				strings.write_string(&b, `{"role":"assistant"`)
-				if len(t.text) > 0 || len(t.tool_calls) == 0 {
-					strings.write_string(&b, `,"content":`)
-					write_json_string(&b, t.text)
-				}
-				if !is_sierra && !is_ollama && !is_gemini && len(t.thinking_sig) > 0 {
-					if len(t.thinking) > 0 {
-						strings.write_string(&b, `,"reasoning_text":`)
-						write_json_string(&b, t.thinking)
-					}
-					strings.write_string(&b, `,"reasoning_opaque":`)
-					write_json_string(&b, t.thinking_sig)
-				}
-				if len(t.tool_calls) > 0 {
-					strings.write_string(&b, `,"tool_calls":[`)
-					for call, ci in t.tool_calls {
-						if ci > 0 { strings.write_byte(&b, ',') }
-						strings.write_string(&b, `{"id":`)
-						write_json_string(&b, call.id)
-						strings.write_string(&b, `,"type":"function","function":{"name":`)
-						write_json_string(&b, call.name)
-						strings.write_string(&b, `,"arguments":`)
-						write_json_string(&b, call.arguments if len(call.arguments) > 0 else "{}")
-						strings.write_byte(&b, '}')
-						if is_gemini && len(call.thought_sig) > 0 {
-							strings.write_string(&b, `,"extra_content":{"google":{"thought_signature":`)
-							write_json_string(&b, call.thought_sig)
-							strings.write_string(&b, `}}`)
+				if !send_tools {
+					content_text := t.text
+					if len(content_text) == 0 && len(t.tool_calls) > 0 {
+						tb := strings.builder_make(context.temp_allocator)
+						strings.write_string(&tb, "[Called tools: ")
+						for call, ci in t.tool_calls {
+							if ci > 0 { strings.write_string(&tb, ", ") }
+							strings.write_string(&tb, call.name)
 						}
-						strings.write_byte(&b, '}')
+						strings.write_byte(&tb, ']')
+						content_text = strings.to_string(tb)
 					}
-					strings.write_byte(&b, ']')
+					strings.write_string(&b, `,"content":`)
+					write_json_string(&b, content_text)
+				} else {
+					if len(t.text) > 0 || len(t.tool_calls) == 0 {
+						strings.write_string(&b, `,"content":`)
+						write_json_string(&b, t.text)
+					}
+					if !is_sierra && !is_ollama && !is_gemini && len(t.thinking_sig) > 0 {
+						if len(t.thinking) > 0 {
+							strings.write_string(&b, `,"reasoning_text":`)
+							write_json_string(&b, t.thinking)
+						}
+						strings.write_string(&b, `,"reasoning_opaque":`)
+						write_json_string(&b, t.thinking_sig)
+					}
+					if len(t.tool_calls) > 0 {
+						strings.write_string(&b, `,"tool_calls":[`)
+						for call, ci in t.tool_calls {
+							if ci > 0 { strings.write_byte(&b, ',') }
+							strings.write_string(&b, `{"id":`)
+							write_json_string(&b, call.id)
+							strings.write_string(&b, `,"type":"function","function":{"name":`)
+							write_json_string(&b, call.name)
+							strings.write_string(&b, `,"arguments":`)
+							write_json_string(&b, call.arguments if len(call.arguments) > 0 else "{}")
+							strings.write_byte(&b, '}')
+							if is_gemini && len(call.thought_sig) > 0 {
+								strings.write_string(&b, `,"extra_content":{"google":{"thought_signature":`)
+								write_json_string(&b, call.thought_sig)
+								strings.write_string(&b, `}}`)
+							}
+							strings.write_byte(&b, '}')
+						}
+						strings.write_byte(&b, ']')
+					}
 				}
 				strings.write_byte(&b, '}')
 			case .Tool_Result:
-				strings.write_string(&b, `{"role":"tool","tool_call_id":`)
-				write_json_string(&b, t.call_id)
-				strings.write_string(&b, `,"content":`)
-				write_json_string(&b, t.text)
-				strings.write_byte(&b, '}')
+				if !send_tools {
+					strings.write_string(&b, `{"role":"user","content":`)
+					write_json_string(&b, fmt.tprintf("[Tool result]\n%s", t.text))
+					strings.write_byte(&b, '}')
+				} else {
+					strings.write_string(&b, `{"role":"tool","tool_call_id":`)
+					write_json_string(&b, t.call_id)
+					strings.write_string(&b, `,"content":`)
+					write_json_string(&b, t.text)
+					strings.write_byte(&b, '}')
+				}
 			}
 		}
 		strings.write_byte(&b, ']')
-		if len(app.tools) > 0 {
+		if send_tools {
 			strings.write_string(&b, `,"tools":[`)
 			for tool, i in app.tools {
 				if i > 0 { strings.write_byte(&b, ',') }
@@ -2001,6 +2081,23 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 	}
 
 	s, resp, herr, was_interrupted := execute_streaming_request(app, api, path, payload, initiator, silent = silent)
+
+	// SIERRA v1.6.0 rejects function tools on non-OpenAI models (400 unsupported_feature) and
+	// currently on gpt-6.1-sol/gpt-6-luna (400 reasoning_effort). Fall back once to chat-only
+	// (no tools) and remember for this session so calls still succeed until SIERRA fixes it.
+	if len(herr) == 0 && resp.status == 400 && auth_provider(app.auth) == .Sierra && copilot_model_supports_tools(app) && len(app.tools) > 0 {
+		raw_err := string(s.raw_body[:])
+		if sierra_is_tools_unsupported_error(raw_err) {
+			sierra_mark_model_no_tools(app, app.model)
+			if !silent {
+				ui_stream_end(app)
+				ui_info(app, "SIERRA rejected tool calling for %s; retrying without tools (chat-only for this session)", app.model)
+				ui_stream_begin(app)
+			}
+			path, payload = build_request_json(app, api, disable_tools = true)
+			s, resp, herr, was_interrupted = execute_streaming_request(app, api, path, payload, initiator, silent = silent)
+		}
+	}
 
 	app.is_streaming = false
 	if !silent {

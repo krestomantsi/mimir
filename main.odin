@@ -148,19 +148,21 @@ discover_project_instructions :: proc(
 	return files[:]
 }
 
-build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocator) -> string {
+build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocator, include_tools := true) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_string(
 		&b,
 		"You are a coding assistant running inside mimir, a coding agent harness. Help users inspect files, run commands, and modify code.",
 	)
 
+	active_tools := app.tools if include_tools else nil
+
 	// <tools>
 	strings.write_string(&b, "\n\n<tools>\n")
-	if len(app.tools) == 0 {
-		strings.write_string(&b, "(none)")
+	if len(active_tools) == 0 {
+		strings.write_string(&b, "(none)\n</tools>")
 	} else {
-		for t, i in app.tools {
+		for t, i in active_tools {
 			if i > 0 {
 				strings.write_byte(&b, '\n')
 			}
@@ -187,12 +189,12 @@ build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocat
 			}
 			fmt.sbprintf(&b, "- %s: %s", t.name, snippet)
 		}
+		strings.write_string(&b, "\n\nAdditional tools may be available.\n</tools>")
 	}
-	strings.write_string(&b, "\n\nAdditional tools may be available.\n</tools>")
 
 	// <rules>
 	has_read, has_bash, has_edit, has_write, has_list, has_find, has_grep, has_subagent: bool
-	for t in app.tools {
+	for t in active_tools {
 		switch t.name {
 		case "read":                has_read = true
 		case "bash":                has_bash = true
@@ -205,49 +207,51 @@ build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocat
 		}
 	}
 	strings.write_string(&b, "\n\n<rules>")
-	strings.write_string(
-		&b,
-		"\n- Every turn costs seconds and tokens: batch independent read-only tool calls (read, grep, list_dir, find_files) in the same turn so they execute in parallel.",
-	)
-	strings.write_string(
-		&b,
-		"\n- Direct entry: if the request names a file or directory, read it on turn 1; if it names a symbol or concept, grep for it on turn 1. Avoid exploratory ls/find/cat turns.",
-	)
-	if has_list || has_find || has_grep {
+	if len(active_tools) > 0 {
 		strings.write_string(
 			&b,
-			"\n- Prefer built-in grep (regex alternation like 'a|b', ';'-separated paths, '!glob' exclusions), read (files or dirs), list_dir, and find_files over bash.",
+			"\n- Every turn costs seconds and tokens: batch independent read-only tool calls (read, grep, list_dir, find_files) in the same turn so they execute in parallel.",
 		)
-	} else if has_bash {
-		strings.write_string(&b, "\n- Use bash for file operations like ls, rg, find")
-	}
-	if has_read {
-		strings.write_string(&b, "\n- File/directory reads: use read (a directory path returns a compact 2-level tree) instead of cat/sed or recursive list_dir. Read small files whole; ranges only for large files. NEVER open guessed files or re-read content already in context.")
-	}
-	strings.write_string(&b, "\n- Question or investigation: read and answer; the output is the proof; execute nothing.")
-	if has_edit {
-		strings.write_string(&b, "\n- Use edit for targeted changes.")
 		strings.write_string(
 			&b,
-			"\n- old_text must exactly and uniquely match the original file. Keep matches short without including large unchanged regions.",
+			"\n- Direct entry: if the request names a file or directory, read it on turn 1; if it names a symbol or concept, grep for it on turn 1. Avoid exploratory ls/find/cat turns.",
 		)
-	}
-	if has_write {
-		strings.write_string(&b, "\n- Use write only for new files or complete rewrites. For very large files (>400 lines or multi-page documents), write the first part and extend it in chunks with write(append=true) rather than one giant tool call.")
-	}
-	if has_bash {
-		fmt.sbprintf(
-			&b,
-			"\n- When using bash, emit commands valid for os=%s shell=%s.",
-			platform_os_name(),
-			platform_shell_name(),
-		)
-	}
-	if has_subagent {
-		strings.write_string(
-			&b,
-			"\n- Use subagent/subagents for parallelizable research across multiple areas or isolated subtasks; prefer mode='explore' for read-only parallel investigation and mode='worker' for targeted code changes.",
-		)
+		if has_list || has_find || has_grep {
+			strings.write_string(
+				&b,
+				"\n- Prefer built-in grep (regex alternation like 'a|b', ';'-separated paths, '!glob' exclusions), read (files or dirs), list_dir, and find_files over bash.",
+			)
+		} else if has_bash {
+			strings.write_string(&b, "\n- Use bash for file operations like ls, rg, find")
+		}
+		if has_read {
+			strings.write_string(&b, "\n- File/directory reads: use read (a directory path returns a compact 2-level tree) instead of cat/sed or recursive list_dir. Read small files whole; ranges only for large files. NEVER open guessed files or re-read content already in context.")
+		}
+		strings.write_string(&b, "\n- Question or investigation: read and answer; the output is the proof; execute nothing.")
+		if has_edit {
+			strings.write_string(&b, "\n- Use edit for targeted changes.")
+			strings.write_string(
+				&b,
+				"\n- old_text must exactly and uniquely match the original file. Keep matches short without including large unchanged regions.",
+			)
+		}
+		if has_write {
+			strings.write_string(&b, "\n- Use write only for new files or complete rewrites. For very large files (>400 lines or multi-page documents), write the first part and extend it in chunks with write(append=true) rather than one giant tool call.")
+		}
+		if has_bash {
+			fmt.sbprintf(
+				&b,
+				"\n- When using bash, emit commands valid for os=%s shell=%s.",
+				platform_os_name(),
+				platform_shell_name(),
+			)
+		}
+		if has_subagent {
+			strings.write_string(
+				&b,
+				"\n- Use subagent/subagents for parallelizable research across multiple areas or isolated subtasks; prefer mode='explore' for read-only parallel investigation and mode='worker' for targeted code changes.",
+			)
+		}
 	}
 	strings.write_string(&b, "\n- Be concise in your responses")
 	strings.write_string(&b, "\n- Show file paths clearly when working with files")
@@ -272,11 +276,11 @@ build_default_system_prompt :: proc(app: ^App, allocator := context.temp_allocat
 	return strings.to_string(b)
 }
 
-effective_system_prompt :: proc(app: ^App, allocator := context.temp_allocator) -> string {
+effective_system_prompt :: proc(app: ^App, allocator := context.temp_allocator, include_tools := true) -> string {
 	if len(app.system_prompt) > 0 {
 		return app.system_prompt
 	}
-	return build_default_system_prompt(app, allocator)
+	return build_default_system_prompt(app, allocator, include_tools = include_tools)
 }
 
 Command :: enum {

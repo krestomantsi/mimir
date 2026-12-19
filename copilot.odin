@@ -79,6 +79,7 @@ Copilot_Model :: struct {
 			tool_calls: bool `json:"tool_calls"`,
 		} `json:"supports"`,
 	} `json:"capabilities"`,
+	reasoning_efforts:    []string `json:"-"`,
 }
 
 Session_Stats :: struct {
@@ -193,14 +194,17 @@ app_record_turn_usage :: proc(app: ^App, u: Turn_Usage) {
 }
 
 Sierra_Model_Info :: struct {
-	model:                       string `json:"model"`,
-	provider:                    string `json:"provider"`,
-	description:                 string `json:"description"`,
-	default_max_tokens:          i64    `json:"default_max_tokens"`,
-	default_temperature:         f64    `json:"default_temperature"`,
-	min_temperature:             f64    `json:"min_temperature"`,
-	max_temperature:             f64    `json:"max_temperature"`,
-	supports_structured_outputs: bool   `json:"supports_structured_outputs"`,
+	model:                       string      `json:"model"`,
+	provider:                    string      `json:"provider"`,
+	description:                 string      `json:"description"`,
+	default_max_tokens:          i64         `json:"default_max_tokens"`,
+	default_temperature:         f64         `json:"default_temperature"`,
+	min_temperature:             f64         `json:"min_temperature"`,
+	max_temperature:             f64         `json:"max_temperature"`,
+	supports_structured_outputs: bool        `json:"supports_structured_outputs"`,
+	supports_tools:              Maybe(bool) `json:"supports_tools"`,
+	reasoning_efforts:           []string    `json:"reasoning_efforts"`,
+	default_reasoning_effort:    string      `json:"default_reasoning_effort"`,
 }
 
 copilot_model_supports_tools :: proc(app: ^App) -> bool {
@@ -210,12 +214,6 @@ copilot_model_supports_tools :: proc(app: ^App) -> bool {
 	}
 	if m, ok := copilot_find_model(app); ok {
 		return m.capabilities.supports.tool_calls
-	}
-	if prov == .Sierra {
-		lower := strings.to_lower(app.model, context.temp_allocator)
-		if strings.has_prefix(lower, "claude") || strings.has_prefix(lower, "grok") {
-			return false
-		}
 	}
 	return true
 }
@@ -231,28 +229,24 @@ sierra_known_context_window :: proc(model_id: string) -> i64 {
 	return 0
 }
 
-sierra_is_tools_unsupported_error :: proc(raw_err: string) -> bool {
-	lower := strings.to_lower(raw_err, context.temp_allocator)
-	if strings.contains(lower, "function tools with reasoning_effort are not supported") {
-		return true
+// Resolves a SIERRA-accepted reasoning_effort value for the active model.
+// Returns "" (omit field so SIERRA uses the model's default_reasoning_effort)
+// when the model's accepted list is unknown or does not include the requested level.
+sierra_reasoning_effort :: proc(app: ^App) -> string {
+	m, ok := copilot_find_model(app)
+	if !ok || len(m.reasoning_efforts) == 0 {
+		return ""
 	}
-	if strings.contains(lower, "do not support tool calling") {
-		return true
+	desired := app.thinking_level
+	if len(desired) == 0 || strings.equal_fold(desired, "off") {
+		desired = "none"
 	}
-	if strings.contains(lower, "unsupported_feature") && strings.contains(lower, "tool") {
-		return true
-	}
-	return false
-}
-
-@(private = "file")
-sierra_mark_model_no_tools :: proc(app: ^App, model_id: string) {
-	for &m in app.models {
-		if m.id == model_id {
-			m.capabilities.supports.tool_calls = false
-			return
+	for allowed in m.reasoning_efforts {
+		if strings.equal_fold(allowed, desired) {
+			return allowed
 		}
 	}
+	return ""
 }
 
 sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocator) -> (models: []Copilot_Model, err_msg: string) {
@@ -266,20 +260,26 @@ sierra_parse_models_json :: proc(raw_json: string, allocator := context.allocato
 	for sm, i in parsed.models {
 		eps := make([]string, 1, allocator)
 		eps[0] = strings.clone("/v1/chat/completions", allocator)
+		efforts: []string
+		if len(sm.reasoning_efforts) > 0 {
+			efforts = make([]string, len(sm.reasoning_efforts), allocator)
+			for eff, ei in sm.reasoning_efforts {
+				efforts[ei] = strings.clone(eff, allocator)
+			}
+		}
 		out[i] = Copilot_Model{
 			id                   = strings.clone(sm.model, allocator),
 			vendor               = strings.clone(sm.provider, allocator),
 			model_picker_enabled = true,
 			supported_endpoints  = eps,
+			reasoning_efforts    = efforts,
 		}
 		out[i].capabilities.type = strings.clone("chat", allocator)
 		out[i].capabilities.limits.max_output_tokens = sm.default_max_tokens
 		if ctx := sierra_known_context_window(sm.model); ctx > 0 {
 			out[i].capabilities.limits.max_context_window_tokens = ctx
 		}
-		// Per SIERRA /v1/chat/completions docs, only OpenAI models support function tool calling;
-		// Anthropic and Grok models return 400 unsupported_feature if tools/tool_calls are sent.
-		out[i].capabilities.supports.tool_calls = strings.equal_fold(sm.provider, "openai")
+		out[i].capabilities.supports.tool_calls = sm.supports_tools.? or_else true
 	}
 	return out, ""
 }
@@ -645,9 +645,9 @@ anthropic_thinking_params :: proc(app: ^App) -> (max_tokens: int, budget_tokens:
 	return max_tok, budget
 }
 
-build_request_json :: proc(app: ^App, api: API_Mode, disable_tools := false) -> (path: string, body: string) {
+build_request_json :: proc(app: ^App, api: API_Mode) -> (path: string, body: string) {
 	b := strings.builder_make(context.temp_allocator)
-	send_tools := !disable_tools && len(app.tools) > 0 && copilot_model_supports_tools(app)
+	send_tools := len(app.tools) > 0 && copilot_model_supports_tools(app)
 	sys_prompt := effective_system_prompt(app, context.temp_allocator, include_tools = send_tools)
 	switch api {
 	case .Responses:
@@ -855,18 +855,19 @@ build_request_json :: proc(app: ^App, api: API_Mode, disable_tools := false) -> 
 		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
+		strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 		if is_sierra {
-			strings.write_string(&b, `,"stream":true`)
-		} else {
-			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
-			if len(app.thinking_level) > 0 {
-				effort := app.thinking_level
-				if (is_ollama || is_gemini) && effort == "off" {
-					effort = "none"
-				}
+			if effort := sierra_reasoning_effort(app); len(effort) > 0 {
 				strings.write_string(&b, `,"reasoning_effort":`)
 				write_json_string(&b, effort)
 			}
+		} else if len(app.thinking_level) > 0 {
+			effort := app.thinking_level
+			if (is_ollama || is_gemini) && effort == "off" {
+				effort = "none"
+			}
+			strings.write_string(&b, `,"reasoning_effort":`)
+			write_json_string(&b, effort)
 		}
 		strings.write_string(&b, `,"messages":[`)
 		first := true
@@ -2082,23 +2083,6 @@ copilot_stream_turn :: proc(app: ^App, initiator: string, silent := false) -> (t
 
 	s, resp, herr, was_interrupted := execute_streaming_request(app, api, path, payload, initiator, silent = silent)
 
-	// SIERRA v1.6.0 rejects function tools on non-OpenAI models (400 unsupported_feature) and
-	// currently on gpt-6.1-sol/gpt-6-luna (400 reasoning_effort). Fall back once to chat-only
-	// (no tools) and remember for this session so calls still succeed until SIERRA fixes it.
-	if len(herr) == 0 && resp.status == 400 && auth_provider(app.auth) == .Sierra && copilot_model_supports_tools(app) && len(app.tools) > 0 {
-		raw_err := string(s.raw_body[:])
-		if sierra_is_tools_unsupported_error(raw_err) {
-			sierra_mark_model_no_tools(app, app.model)
-			if !silent {
-				ui_stream_end(app)
-				ui_info(app, "SIERRA rejected tool calling for %s; retrying without tools (chat-only for this session)", app.model)
-				ui_stream_begin(app)
-			}
-			path, payload = build_request_json(app, api, disable_tools = true)
-			s, resp, herr, was_interrupted = execute_streaming_request(app, api, path, payload, initiator, silent = silent)
-		}
-	}
-
 	app.is_streaming = false
 	if !silent {
 		ui_stream_end(app)
@@ -2215,18 +2199,19 @@ build_simple_text_request_json :: proc(
 		path = "/v1/chat/completions" if (is_sierra || is_ollama) else "/chat/completions"
 		strings.write_string(&b, `{"model":`)
 		write_json_string(&b, app.model)
+		strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
 		if is_sierra {
-			strings.write_string(&b, `,"stream":true`)
-		} else {
-			strings.write_string(&b, `,"stream":true,"stream_options":{"include_usage":true}`)
-			if len(app.thinking_level) > 0 {
-				effort := app.thinking_level
-				if (is_ollama || is_gemini) && effort == "off" {
-					effort = "none"
-				}
+			if effort := sierra_reasoning_effort(app); len(effort) > 0 {
 				strings.write_string(&b, `,"reasoning_effort":`)
 				write_json_string(&b, effort)
 			}
+		} else if len(app.thinking_level) > 0 {
+			effort := app.thinking_level
+			if (is_ollama || is_gemini) && effort == "off" {
+				effort = "none"
+			}
+			strings.write_string(&b, `,"reasoning_effort":`)
+			write_json_string(&b, effort)
 		}
 		strings.write_string(&b, `,"messages":[`)
 		if len(system_prompt) > 0 {

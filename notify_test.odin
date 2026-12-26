@@ -102,3 +102,30 @@ test_notify_mode_and_formatting :: proc(t: ^testing.T) {
 	app.parent_app = &parent
 	testing.expect(t, !notify_should_emit(&app))
 }
+
+@(test)
+test_sudo_notify_summary :: proc(t: ^testing.T) {
+	testing.expect_value(
+		t,
+		format_sudo_notify_summary("apt-get update", context.temp_allocator),
+		"Sudo approval needed: apt-get update",
+	)
+	testing.expect_value(
+		t,
+		format_sudo_notify_summary("  echo\n\thello\t  world \x07 ", context.temp_allocator),
+		"Sudo approval needed: echo hello world",
+	)
+	testing.expect_value(
+		t,
+		format_sudo_notify_summary("   ", context.temp_allocator),
+		"Sudo approval needed",
+	)
+	long_cmd := "systemctl restart very-long-service-name-alpha very-long-service-name-beta very-long-service-name-gamma"
+	summary := format_sudo_notify_summary(long_cmd, context.temp_allocator)
+	testing.expect(t, len(summary) <= len("Sudo approval needed: ") + SUDO_NOTIFY_CMD_MAX_LEN)
+	testing.expect_value(
+		t,
+		summary,
+		"Sudo approval needed: systemctl restart very-long-service-name-alpha very-long-service-name-beta ve...",
+	)
+}

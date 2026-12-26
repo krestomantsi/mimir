@@ -202,8 +202,60 @@ notify_herdr_status :: proc(app: ^App, status: Herdr_Status) {
 	notify_emit_osc(app, format_osc_7501(status, context.temp_allocator))
 }
 
+SUDO_NOTIFY_CMD_MAX_LEN :: 80
+
+format_sudo_notify_summary :: proc(command: string, allocator := context.temp_allocator) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	prev_space := false
+	trimmed := strings.trim_space(command)
+	for r in trimmed {
+		if r == '\r' || r == '\n' || r == '\t' || r == ' ' {
+			if !prev_space && strings.builder_len(b) > 0 {
+				strings.write_byte(&b, ' ')
+				prev_space = true
+			}
+		} else if r >= 0x20 && r != 0x7f {
+			strings.write_rune(&b, r)
+			prev_space = false
+		}
+	}
+	clean := strings.trim_space(strings.to_string(b))
+	if len(clean) == 0 {
+		return strings.clone("Sudo approval needed", allocator)
+	}
+	if len(clean) > SUDO_NOTIFY_CMD_MAX_LEN {
+		cut := SUDO_NOTIFY_CMD_MAX_LEN - 3
+		for cut > 0 && (clean[cut] & 0xC0) == 0x80 {
+			cut -= 1
+		}
+		return fmt.aprintf("Sudo approval needed: %s...", clean[:cut], allocator = allocator)
+	}
+	return fmt.aprintf("Sudo approval needed: %s", clean, allocator = allocator)
+}
+
 notify_response_started :: proc(app: ^App) {
 	notify_herdr_status(app, .Working)
+}
+
+notify_sudo_requested :: proc(app: ^App, command: string) {
+	if !notify_should_emit(app) {
+		return
+	}
+	env := app.ui.term_env
+	summary := format_sudo_notify_summary(command, context.temp_allocator)
+
+	if env.in_herdr_app {
+		notify_emit_osc(app, format_osc_7501(.Blocked, context.temp_allocator))
+	}
+	if env.in_zellij {
+		_ = notify_run_quiet({"zellij", "prompt", "notify", summary, "--title", "mimir", "--timeout", "10s"})
+	}
+	if env.in_herdr_tui {
+		_ = notify_run_quiet({"herdr", "notification", "show", "mimir", "--body", summary, "--sound", "request"})
+	}
+	if !term_env_has_host(env) && app.notify_mode == .On {
+		notify_emit_osc(app, format_osc_9(fmt.tprintf("mimir: %s", summary), context.temp_allocator))
+	}
 }
 
 notify_response_done :: proc(app: ^App, ok: bool, cancelled: bool, elapsed: time.Duration) {

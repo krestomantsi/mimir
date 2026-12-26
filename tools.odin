@@ -1957,6 +1957,8 @@ tool_bash_approve_sudo :: proc(
 	if len(work_dir) > 0 {
 		fmt.printf("  %scwd:%s %s\n", ANSI_MUTED, ANSI_RESET, work_dir)
 	}
+	notify_sudo_requested(app, command)
+	defer notify_herdr_status(app, .Working)
 	if !prompt_yes_no("Approve? [y/N]: ") {
 		return false, 0, "sudo command denied by user"
 	}

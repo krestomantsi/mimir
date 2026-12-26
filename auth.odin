@@ -72,7 +72,18 @@ auth_provider :: proc(auth: Copilot_Auth) -> Provider {
 	if len(auth.gemini_api_key) > 0 && len(auth.github_token) == 0 && len(auth.copilot_token) == 0 {
 		return .Gemini
 	}
+	if len(auth.ollama_base_url) > 0 && len(auth.github_token) == 0 && len(auth.copilot_token) == 0 {
+		return .Ollama
+	}
 	return .Copilot
+}
+
+auth_has_saved_data :: proc(auth: Copilot_Auth) -> bool {
+	has_copilot := len(auth.github_token) > 0 || len(auth.copilot_token) > 0
+	has_sierra := len(auth.sierra_api_key) > 0
+	has_gemini := len(auth.gemini_api_key) > 0
+	has_ollama := auth_provider(auth) == .Ollama || len(auth.ollama_base_url) > 0
+	return has_copilot || has_sierra || has_gemini || has_ollama
 }
 
 auth_has_credentials :: proc(auth: Copilot_Auth) -> bool {
@@ -218,10 +229,7 @@ copilot_load_saved_auth :: proc(allocator := context.allocator) -> (auth: Copilo
 	if rerr != nil || json.unmarshal(data, &auth, allocator = allocator) != nil {
 		return {}, false
 	}
-	has_copilot := len(auth.github_token) > 0 || len(auth.copilot_token) > 0
-	has_sierra := len(auth.sierra_api_key) > 0
-	has_gemini := len(auth.gemini_api_key) > 0
-	return auth, has_copilot || has_sierra || has_gemini
+	return auth, auth_has_saved_data(auth)
 }
 
 @(private = "file")

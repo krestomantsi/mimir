@@ -297,10 +297,17 @@ test_ollama_auth_and_models_parsing :: proc(t: ^testing.T) {
 	ollama_auth := Copilot_Auth{provider = "ollama"}
 	testing.expect_value(t, auth_provider(ollama_auth), Provider.Ollama)
 	testing.expect(t, auth_has_credentials(ollama_auth))
+	testing.expect(t, auth_has_saved_data(ollama_auth))
 	testing.expect_value(t, copilot_base_url(ollama_auth, context.temp_allocator), OLLAMA_DEFAULT_BASE_URL)
 
 	custom_auth := Copilot_Auth{provider = "ollama", ollama_base_url = "192.168.1.10:11434/"}
+	testing.expect(t, auth_has_saved_data(custom_auth))
 	testing.expect_value(t, copilot_base_url(custom_auth, context.temp_allocator), "http://192.168.1.10:11434")
+
+	url_only_ollama := Copilot_Auth{ollama_base_url = "http://192.0.2.1:11434"}
+	testing.expect_value(t, auth_provider(url_only_ollama), Provider.Ollama)
+	testing.expect(t, auth_has_saved_data(url_only_ollama))
+	testing.expect(t, !auth_has_saved_data(Copilot_Auth{}))
 
 	tags_json := `{"models":[{"name":"inkling-2-mini:latest","details":{"family":"inkling2_loop","context_length":1048576},"capabilities":["completion","tools","thinking"]}]}`
 	models, err := ollama_parse_models_json(tags_json, context.temp_allocator)

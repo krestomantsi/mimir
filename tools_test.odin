@@ -2411,6 +2411,12 @@ test_session_repair_tool_turns :: proc(t: ^testing.T) {
 test_sudo_mode_parsing_and_detection :: proc(t: ^testing.T) {
 	m, ok := parse_sudo_mode("ask")
 	testing.expect(t, ok && m == .Ask)
+	m, ok = parse_sudo_mode("auto")
+	testing.expect(t, ok && m == .Auto)
+	m, ok = parse_sudo_mode("AUTO-APPROVE")
+	testing.expect(t, ok && m == .Auto)
+	m, ok = parse_sudo_mode("yes")
+	testing.expect(t, ok && m == .Auto)
 	m, ok = parse_sudo_mode("OFF")
 	testing.expect(t, ok && m == .Off)
 	m, ok = parse_sudo_mode("nopasswd")
@@ -2421,6 +2427,7 @@ test_sudo_mode_parsing_and_detection :: proc(t: ^testing.T) {
 	testing.expect(t, !ok)
 
 	testing.expect_value(t, sudo_mode_name(.Ask), "ask")
+	testing.expect_value(t, sudo_mode_name(.Auto), "auto")
 	testing.expect_value(t, sudo_mode_name(.Off), "off")
 	testing.expect_value(t, sudo_mode_name(.NoPasswd), "nopasswd")
 

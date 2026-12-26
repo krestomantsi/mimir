@@ -1943,6 +1943,7 @@ tool_bash_approve_sudo :: proc(
 	command: string,
 	work_dir: string,
 	fallback_pw_buf: []byte,
+	skip_confirm := false,
 ) -> (approved: bool, fallback_pw_len: int, err_msg: string) {
 	was_capturing := app.task_capture.active
 	if was_capturing {
@@ -1952,19 +1953,31 @@ tool_bash_approve_sudo :: proc(
 		task_input_start(app)
 	}
 
-	fmt.printf("%s%s[sudo]%s Run command as root?\n", ANSI_BOLD, ANSI_YELLOW, ANSI_RESET)
-	fmt.printf("  %scmd:%s %s\n", ANSI_MUTED, ANSI_RESET, command)
-	if len(work_dir) > 0 {
-		fmt.printf("  %scwd:%s %s\n", ANSI_MUTED, ANSI_RESET, work_dir)
-	}
-	notify_sudo_requested(app, command)
-	defer notify_herdr_status(app, .Working)
-	if !prompt_yes_no("Approve? [y/N]: ") {
-		return false, 0, "sudo command denied by user"
-	}
+	if skip_confirm {
+		fmt.printf("%s%s[sudo]%s %s\n", ANSI_BOLD, ANSI_YELLOW, ANSI_RESET, command)
+		if platform_sudo_check_cached() {
+			return true, 0, ""
+		}
+		if !app.ui.is_tty || !platform_is_stdin_tty() {
+			return false, 0, "sudo requires an interactive TTY to prompt for password (no cached credentials). Use --sudo nopasswd for non-interactive runs with NOPASSWD sudoers."
+		}
+		notify_sudo_requested(app, command)
+		defer notify_herdr_status(app, .Working)
+	} else {
+		fmt.printf("%s%s[sudo]%s Run command as root?\n", ANSI_BOLD, ANSI_YELLOW, ANSI_RESET)
+		fmt.printf("  %scmd:%s %s\n", ANSI_MUTED, ANSI_RESET, command)
+		if len(work_dir) > 0 {
+			fmt.printf("  %scwd:%s %s\n", ANSI_MUTED, ANSI_RESET, work_dir)
+		}
+		notify_sudo_requested(app, command)
+		defer notify_herdr_status(app, .Working)
+		if !prompt_yes_no("Approve? [y/N]: ") {
+			return false, 0, "sudo command denied by user"
+		}
 
-	if platform_sudo_check_cached() {
-		return true, 0, ""
+		if platform_sudo_check_cached() {
+			return true, 0, ""
+		}
 	}
 
 	for attempt in 0 ..< 3 {
@@ -2054,11 +2067,11 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 					is_root := g_tool_active_app != nil && g_tool_active_app.parent_app == nil
 					if !is_root {
 						return strings.clone(
-							"sudo is not allowed from sub-agents in sudo_mode=ask. Ask the root agent to run the privileged command, or switch to /sudo nopasswd.",
+							"sudo is not allowed from sub-agents in sudo_mode=ask/auto. Ask the root agent to run the privileged command, or switch to /sudo nopasswd.",
 							allocator,
 						), true
 					}
-					if !g_tool_active_app.ui.is_tty || !platform_is_stdin_tty() {
+					if sudo_mode == .Ask && (!g_tool_active_app.ui.is_tty || !platform_is_stdin_tty()) {
 						return strings.clone(
 							"sudo requires an interactive TTY for confirmation (sudo_mode=ask). Use --sudo nopasswd for non-interactive runs with NOPASSWD sudoers.",
 							allocator,
@@ -2069,6 +2082,7 @@ tool_bash :: proc(args_json: string, allocator: runtime.Allocator) -> (string, b
 						args.command,
 						work_dir,
 						fallback_pw_buf[:],
+						skip_confirm = sudo_mode == .Auto,
 					)
 					if !approved {
 						return strings.clone(err_msg, allocator), true

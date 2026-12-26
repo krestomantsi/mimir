@@ -1021,7 +1021,7 @@ Interactive commands (Tab to autocomplete):
                                           Run multiple sub-agents concurrently
   /compact [instructions]                 Compact conversation history into a summary checkpoint
   /queue [clear]                          Show or clear queued steering/follow-up messages
-  /sudo [ask|off|nopasswd]                Configure bash tool sudo mode (POSIX)
+  /sudo [ask|auto|off|nopasswd]           Configure bash tool sudo mode (POSIX)
   /notify [auto|on|off|test]              Configure or test completion alerts (Zellij / Herdr)
   /settings                               Show active settings
   /save-settings                          Save current settings to settings.json
@@ -1041,7 +1041,7 @@ Flags:
   -s, --system <prompt>                   Override system prompt
   -r, --resume [id|#|last]                Restore a saved session on startup (alias: --restore)
   --tools / --no-tools                    Enable or disable coding tools
-  --sudo ask|off|nopasswd                 Configure bash tool sudo mode (default: ask)
+  --sudo ask|auto|off|nopasswd            Configure bash tool sudo mode (default: ask)
   --max-turns <n>                         Max tool-loop turns per prompt (0 = unbounded, default: 0)
   --timeout <secs>                        First-event request timeout in seconds (default: 180)
   --idle-timeout <secs>                   Stream idle timeout in seconds (0 = disabled, default: 300)
@@ -1611,7 +1611,7 @@ parse_agent_flags :: proc(app: ^App, args: []string) -> (flags: Agent_Flags, ok:
 			if sm, sok := parse_sudo_mode(v); sok {
 				app.sudo_mode = sm
 			} else {
-				ui_error(app, fmt.tprintf("invalid --sudo %q (ask|off|nopasswd)", v))
+				ui_error(app, fmt.tprintf("invalid --sudo %q (ask|auto|off|nopasswd)", v))
 				return {}, false
 			}
 		case a == "--auto-compact":
@@ -1753,10 +1753,10 @@ handle_slash_command :: proc(app: ^App, line: string) -> (should_quit: bool) {
 				app.sudo_mode = sm
 				ui_info(app, "sudo mode set to %s (use /save-settings to persist)", sudo_mode_name(app.sudo_mode))
 			} else {
-				ui_error(app, fmt.tprintf("invalid sudo mode %q (ask|off|nopasswd)", fields[1]))
+				ui_error(app, fmt.tprintf("invalid sudo mode %q (ask|auto|off|nopasswd)", fields[1]))
 			}
 		} else {
-			ui_info(app, "sudo mode: %s (options: ask, off, nopasswd)", sudo_mode_name(app.sudo_mode))
+			ui_info(app, "sudo mode: %s (options: ask, auto, off, nopasswd)", sudo_mode_name(app.sudo_mode))
 		}
 	case .Notify:
 		if len(fields) > 1 {

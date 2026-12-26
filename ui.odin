@@ -3035,7 +3035,7 @@ ui_help_print :: proc(app: ^App) {
 			title = "Appearance & Config",
 			items = {
 				{"/theme [name]", "List or switch color theme"},
-				{"/sudo [ask|off|nopasswd]", "Configure bash sudo mode"},
+				{"/sudo [ask|auto|off|nopasswd]", "Configure bash sudo mode"},
 				{"/notify [auto|on|off|test]", "Configure or test completion alerts"},
 				{"/settings", "Show active configuration"},
 				{"/save-settings", "Persist current settings"},

@@ -9,6 +9,7 @@ import "core:strings"
 
 Sudo_Mode :: enum {
 	Ask,
+	Auto,
 	Off,
 	NoPasswd,
 }
@@ -16,6 +17,7 @@ Sudo_Mode :: enum {
 sudo_mode_name :: proc(mode: Sudo_Mode) -> string {
 	switch mode {
 	case .Ask:      return "ask"
+	case .Auto:     return "auto"
 	case .Off:      return "off"
 	case .NoPasswd: return "nopasswd"
 	}
@@ -26,6 +28,8 @@ parse_sudo_mode :: proc(s: string) -> (mode: Sudo_Mode, ok: bool) {
 	switch strings.to_lower(strings.trim_space(s), context.temp_allocator) {
 	case "ask", "prompt", "confirm":
 		return .Ask, true
+	case "auto", "auto-approve", "yes":
+		return .Auto, true
 	case "off", "disabled", "none", "false":
 		return .Off, true
 	case "nopasswd", "no-passwd", "non-interactive":
